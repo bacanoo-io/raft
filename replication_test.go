@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -53,7 +54,8 @@ func startTestCluster(t *testing.T, opts testClusterOpts) *cluster {
 		if opts.logs != nil {
 			logs = opts.logs(i, store)
 		}
-		_, snaps := FileSnapTest(t)
+		dir, snaps := FileSnapTest(t)
+		c.dirs = append(c.dirs, dir)
 		conf := *opts.conf
 		conf.LocalID = configuration.Servers[i].ID
 		conf.Logger = newTestLoggerWithPrefix(t, string(conf.LocalID))
@@ -76,6 +78,11 @@ func startTestCluster(t *testing.T, opts testClusterOpts) *cluster {
 // cluster.Close would end the whole test process then.
 func shutdownWithin(t *testing.T, c *cluster, limit time.Duration) {
 	t.Helper()
+	defer func() {
+		for _, dir := range c.dirs {
+			_ = os.RemoveAll(dir)
+		}
+	}()
 	deadline := time.After(limit)
 	for _, r := range c.rafts {
 		done := make(chan error, 1)
@@ -97,6 +104,11 @@ type faultyStore struct {
 	delay      time.Duration // of every StoreLogs
 	hang       time.Duration // of the next StoreLogs only
 	failStores int           // so many of the next StoreLogs fail
+
+	failAfterDelete bool   // the StoreLogs after the next DeleteRange fails
+	failDelete      bool   // the next DeleteRange fails
+	deleteTail      uint64 // and deletes so many entries at the end before
+	beforeDelete    func() // called by the next DeleteRange
 }
 
 func (s *faultyStore) set(change func(s *faultyStore)) {
@@ -109,7 +121,7 @@ func (s *faultyStore) set(change func(s *faultyStore)) {
 func (s *faultyStore) pending() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.failStores > 0 || s.hang > 0
+	return s.failStores > 0 || s.hang > 0 || s.failAfterDelete || s.failDelete
 }
 
 func (s *faultyStore) StoreLogs(logs []*Log) error {
@@ -127,6 +139,32 @@ func (s *faultyStore) StoreLogs(logs []*Log) error {
 		return errors.New("injected failure of StoreLogs")
 	}
 	return s.LogStore.StoreLogs(logs)
+}
+
+func (s *faultyStore) DeleteRange(min, max uint64) error {
+	s.mu.Lock()
+	before := s.beforeDelete
+	s.beforeDelete = nil
+	fail, tail := s.failDelete, s.deleteTail
+	s.failDelete = false
+	if s.failAfterDelete {
+		s.failAfterDelete = false
+		s.failStores = 1
+	}
+	s.mu.Unlock()
+
+	if before != nil {
+		before()
+	}
+	if fail {
+		if tail > 0 {
+			if err := s.LogStore.DeleteRange(max-tail+1, max); err != nil {
+				return err
+			}
+		}
+		return errors.New("injected failure of DeleteRange")
+	}
+	return s.LogStore.DeleteRange(min, max)
 }
 
 // TestRaft_PipelineReplicate_FollowerCatchesUp gives a follower that gets its

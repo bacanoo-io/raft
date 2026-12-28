@@ -3501,3 +3501,221 @@ func TestRaft_PreVote_ShouldRejectNonLeader(t *testing.T) {
 		t.Fatalf("expected pre-vote to not be granted, but it was granted, %+v", resp)
 	}
 }
+
+// testLogs returns one command for each term, the first with the given index.
+func testLogs(first uint64, terms ...uint64) []*Log {
+	var logs []*Log
+	for i, term := range terms {
+		index := first + uint64(i)
+		logs = append(logs, &Log{Index: index, Term: term, Type: LogCommand, Data: fmt.Appendf(nil, "%d in term %d", index, term)})
+	}
+	return logs
+}
+
+// TestRaft_AppendEntries_TruncationFails checks what a follower takes for the
+// end of its log when the write directly after a truncation fails, or the
+// truncation itself: it must be what the store holds. Votes are given and asked
+// for by it, and every later request of the leader is checked against it.
+func TestRaft_AppendEntries_TruncationFails(t *testing.T) {
+	// The follower has the entries 1 to 6 of the terms 1 1 1 2 2 2, and a
+	// configuration at 5. The leader of term 3 has other entries from 4 on.
+	leaderLog := testLogs(1, 1, 1, 1, 3, 3)
+	cases := []struct {
+		name     string
+		prev     uint64 // the entry before those in the request
+		snapshot uint64 // the index of the last snapshot
+		diverges bool   // already the first entry differs
+		fault    func(s *faultyStore, inner *InmemStore)
+
+		wantIndex, wantTerm uint64
+		wantConfig          uint64 // the index of the latest configuration
+	}{
+		{
+			name:      "first entry of the request conflicts",
+			prev:      3,
+			fault:     func(s *faultyStore, _ *InmemStore) { s.failAfterDelete = true },
+			wantIndex: 3, wantTerm: 1, wantConfig: 1,
+		},
+		{
+			name:      "later entry of the request conflicts",
+			prev:      1,
+			fault:     func(s *faultyStore, _ *InmemStore) { s.failAfterDelete = true },
+			wantIndex: 3, wantTerm: 1, wantConfig: 1,
+		},
+		{
+			// A snapshot runs beside this and compacts the log up to its index
+			// after the previous entry was checked.
+			name:     "log is empty after it, above a snapshot",
+			prev:     3,
+			snapshot: 3,
+			fault: func(s *faultyStore, inner *InmemStore) {
+				s.failAfterDelete = true
+				s.beforeDelete = func() { _ = inner.DeleteRange(1, 3) }
+			},
+			wantIndex: 3, wantTerm: 1, wantConfig: 1,
+		},
+		{
+			name:      "nothing deleted",
+			prev:      3,
+			fault:     func(s *faultyStore, _ *InmemStore) { s.failDelete = true },
+			wantIndex: 6, wantTerm: 2, wantConfig: 5,
+		},
+		{
+			name:      "last entry deleted",
+			prev:      3,
+			fault:     func(s *faultyStore, _ *InmemStore) { s.failDelete, s.deleteTail = true, 1 },
+			wantIndex: 5, wantTerm: 2, wantConfig: 5,
+		},
+		{
+			name:      "last two entries deleted, with the configuration",
+			prev:      3,
+			fault:     func(s *faultyStore, _ *InmemStore) { s.failDelete, s.deleteTail = true, 2 },
+			wantIndex: 4, wantTerm: 2, wantConfig: 1,
+		},
+		{
+			name:      "all deleted and still an error",
+			prev:      3,
+			fault:     func(s *faultyStore, _ *InmemStore) { s.failDelete, s.deleteTail = true, 3 },
+			wantIndex: 3, wantTerm: 1, wantConfig: 1,
+		},
+	}
+	for _, tc := range cases {
+		for _, cached := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cache=%v", tc.name, cached), func(t *testing.T) {
+				old := Configuration{Servers: []Server{{ID: "a", Address: "a"}, {ID: "b", Address: "b"}}}
+				dropped := Configuration{Servers: append(old.Clone().Servers, Server{ID: "c", Address: "c"})}
+
+				inner := NewInmemStore()
+				logs := testLogs(1, 1, 1, 1, 2, 2, 2)
+				logs[0].Type, logs[0].Data = LogConfiguration, EncodeConfiguration(old)
+				logs[4].Type, logs[4].Data = LogConfiguration, EncodeConfiguration(dropped)
+				faulty := &faultyStore{LogStore: inner}
+				var store LogStore = faulty
+				if cached {
+					cache, err := NewLogCache(16, faulty)
+					require.NoError(t, err)
+					store = cache
+				}
+				require.NoError(t, store.StoreLogs(logs))
+				require.NoError(t, inner.SetUint64(keyCurrentTerm, 3))
+
+				conf := inmemConfig(t)
+				conf.LocalID = "a"
+				conf.skipStartup = true
+				_, trans := NewInmemTransport("a")
+				r, err := NewRaft(conf, &MockFSM{}, store, inner, NewInmemSnapshotStore(), trans)
+				require.NoError(t, err)
+				if tc.snapshot > 0 {
+					r.setLastSnapshot(tc.snapshot, 1)
+				}
+				require.EqualValues(t, 5, r.configurations.latestIndex)
+
+				request := func() *AppendEntriesResponse {
+					respCh := make(chan RPCResponse, 1)
+					r.appendEntries(RPC{RespChan: respCh}, &AppendEntriesRequest{
+						RPCHeader:    RPCHeader{ID: []byte("b"), Addr: []byte("b")},
+						Term:         3,
+						PrevLogEntry: tc.prev,
+						PrevLogTerm:  1,
+						Entries:      leaderLog[tc.prev:],
+					})
+					resp := <-respCh
+					require.NoError(t, resp.Error)
+					return resp.Response.(*AppendEntriesResponse)
+				}
+
+				faulty.set(func(s *faultyStore) { tc.fault(s, inner) })
+				require.False(t, request().Success)
+				require.False(t, faulty.pending(), "the fault did not happen")
+
+				index, term := r.getLastLog()
+				require.Equal(t, []uint64{tc.wantIndex, tc.wantTerm}, []uint64{index, term}, "end of the log")
+				index, term = r.getLastEntry()
+				require.Equal(t, []uint64{tc.wantIndex, tc.wantTerm}, []uint64{index, term}, "last entry")
+				if tc.snapshot == 0 {
+					stored, err := inner.LastIndex()
+					require.NoError(t, err)
+					require.Equal(t, stored, r.getLastIndex(), "last index of the store")
+				}
+				require.Equal(t, tc.wantConfig, r.configurations.latestIndex, "index of the configuration")
+				wantServers := len(old.Servers)
+				if tc.wantConfig == 5 {
+					wantServers++
+				}
+				require.Len(t, r.configurations.latest.Servers, wantServers)
+
+				// The leader sends the same again, and now the disk works.
+				require.True(t, request().Success, "the follower refuses the entries for ever")
+				index, term = r.getLastLog()
+				require.Equal(t, []uint64{5, 3}, []uint64{index, term}, "end of the log at last")
+				for _, want := range leaderLog[3:] {
+					var got Log
+					require.NoError(t, store.GetLog(want.Index, &got))
+					require.Equal(t, want.Data, got.Data)
+				}
+				require.EqualValues(t, 1, r.configurations.latestIndex)
+			})
+		}
+	}
+}
+
+// TestRaft_AppendEntries_TruncationFails_CatchesUp is the same with a cluster:
+// a server with entries of an old leader joins, its store fails once directly
+// after the truncation, and it must catch up without a restart.
+func TestRaft_AppendEntries_TruncationFails_CatchesUp(t *testing.T) {
+	cases := []struct {
+		name  string
+		fault func(s *faultyStore)
+	}{
+		{name: "write fails", fault: func(s *faultyStore) { s.failAfterDelete = true }},
+		{name: "truncation fails half way", fault: func(s *faultyStore) { s.failDelete, s.deleteTail = true, 2 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var trans []Transport
+			for range 3 {
+				_, tr := NewInmemTransport("")
+				trans = append(trans, tr)
+			}
+			for _, from := range trans {
+				for _, to := range trans {
+					if from != to {
+						from.(*InmemTransport).Connect(to.LocalAddr(), to)
+					}
+				}
+			}
+			const behind = 2
+			faulty := &faultyStore{}
+			c := startTestCluster(t, testClusterOpts{
+				conf:  inmemConfig(t),
+				trans: trans,
+				logs: func(i int, store *InmemStore) LogStore {
+					if i != behind {
+						return store
+					}
+					faulty.LogStore = store
+					return faulty
+				},
+				seed: func(i int, store *InmemStore) {
+					require.NoError(t, store.SetUint64(keyCurrentTerm, 3))
+					if i == behind {
+						// The older term cannot win the election.
+						require.NoError(t, store.StoreLogs(testLogs(2, 2, 2, 2, 2, 2, 2)))
+						tc.fault(faulty)
+						return
+					}
+					require.NoError(t, store.StoreLogs(testLogs(2, 3, 3, 3)))
+				},
+			})
+			defer shutdownWithin(t, c, 10*time.Second)
+
+			leader := c.Leader()
+			future := leader.Apply([]byte("new"), time.Second)
+			require.NoError(t, future.Error())
+			require.Eventually(t, func() bool { return c.rafts[behind].AppliedIndex() >= future.Index() },
+				5*time.Second, 5*time.Millisecond, "the follower does not catch up")
+			require.False(t, faulty.pending(), "the fault did not happen")
+			c.EnsureSame(t)
+		})
+	}
+}

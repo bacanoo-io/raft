@@ -1525,6 +1525,7 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 
 		// Delete any conflicting entries, skip any duplicates
 		lastLogIdx, _ := r.getLastLog()
+		prevTerm := a.PrevLogTerm // of the entry before the one in the loop
 		var newEntries []*Log
 		for i, entry := range a.Entries {
 			if entry.Index > lastLogIdx {
@@ -1540,16 +1541,14 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 			}
 			if entry.Term != storeEntry.Term {
 				r.logger.Warn("clearing log suffix", "from", entry.Index, "to", lastLogIdx)
-				if err := r.logs.DeleteRange(entry.Index, lastLogIdx); err != nil {
+				if err := r.truncateLog(entry.Index, lastLogIdx, prevTerm); err != nil {
 					r.logger.Error("failed to clear log suffix", "error", err)
 					return
-				}
-				if entry.Index <= r.configurations.latestIndex {
-					r.setLatestConfiguration(r.configurations.committed, r.configurations.committedIndex)
 				}
 				newEntries = a.Entries[i:]
 				break
 			}
+			prevTerm = entry.Term
 		}
 
 		if n := len(newEntries); n > 0 {
@@ -1561,8 +1560,6 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 			// Append the new entries
 			if err := r.logs.StoreLogs(newEntries); err != nil {
 				r.logger.Error("failed to append to logs", "error", err)
-				// TODO: leaving r.getLastLog() in the wrong
-				// state if there was a truncation above
 				return
 			}
 
@@ -1600,6 +1597,40 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 	// Everything went well, set success
 	resp.Success = true
 	r.setLastContact()
+}
+
+// truncateLog deletes the entries from first to last, the end of the log. They
+// conflict with the entries of the leader. prevTerm is the term of the entry
+// before first, which the caller has compared with the leader's. This must only
+// be called from the main thread.
+//
+// The last log and the latest configuration follow what the store holds, also
+// when it returns an error. The write of the new entries can fail after this,
+// and a server that believes in deleted entries refuses every later request of
+// the leader, and gives and asks for votes with a log that it does not have.
+func (r *Raft) truncateLog(first, last, prevTerm uint64) error {
+	err := r.logs.DeleteRange(first, last)
+	lastIdx, lastTerm := first-1, prevTerm
+	if err != nil {
+		// The store may have deleted a part. Without an answer, or when the
+		// last entry is still there, everything stays as it was.
+		storeIdx, idxErr := r.logs.LastIndex()
+		if idxErr != nil || storeIdx >= last {
+			return err
+		}
+		if storeIdx >= first {
+			var entry Log
+			if getErr := r.logs.GetLog(storeIdx, &entry); getErr != nil {
+				return err
+			}
+			lastIdx, lastTerm = storeIdx, entry.Term
+		}
+	}
+	r.setLastLog(lastIdx, lastTerm)
+	if r.configurations.latestIndex > lastIdx {
+		r.setLatestConfiguration(r.configurations.committed, r.configurations.committedIndex)
+	}
+	return err
 }
 
 // processConfigurationLogEntry takes a log entry and updates the latest
