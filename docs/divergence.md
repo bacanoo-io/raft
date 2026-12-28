@@ -92,6 +92,22 @@ triggering at the application level. Consul was the first to implement this via
 mechanisms in their [API/CLI][transleader-cli] and [graceful agent
 shutdown][transleader-shutdown].
 
+## Verifying the leader (this fork only)
+
+`VerifyLeader` asks a quorum whether this server is still the leader. An
+application can use it for a read that must see every earlier write, as in the
+[Raft dissertation][diss] (§6.4).
+
+In this fork an answer from a follower counts only for the `VerifyLeader` calls
+that began before the leader sent that request. HashiCorp Raft counts every
+answer that arrives, also one to an older request. When the process of the
+leader stands still for some time, such an answer can wait in its socket while
+the other servers elect a new leader. It then confirms the old leader.
+
+Every call triggers a heartbeat at once, as before. A call that begins while a
+heartbeat is on its way waits for that one and for the next, so it can take up
+to two round trips.
+
 [^1]: See https://raft.github.io/ for a comprehensive list of papers and
     resources.
 

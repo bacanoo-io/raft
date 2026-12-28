@@ -6,6 +6,7 @@ package raft
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -81,9 +82,12 @@ type followerReplication struct {
 	// this server is still leader.
 	notifyCh chan struct{}
 	// notify is a map of futures to be resolved upon receipt of an
-	// acknowledgement, then cleared from this map.
-	notify map[*verifyFuture]struct{}
-	// notifyLock protects 'notify'.
+	// acknowledgement, then cleared from this map. The value is the number of
+	// the future, in the order in which they were added.
+	notify map[*verifyFuture]uint64
+	// lastNotify is the number of the future that was added last.
+	lastNotify uint64
+	// notifyLock protects 'notify' and 'lastNotify'.
 	notifyLock sync.Mutex
 
 	// stepDown is used to indicate to the leader that we
@@ -95,17 +99,55 @@ type followerReplication struct {
 	allowPipeline bool
 }
 
-// notifyAll is used to notify all the waiting verify futures
-// if the follower believes we are still the leader.
-func (s *followerReplication) notifyAll(leader bool) {
-	// Clear the waiting notifies minimizing lock time
+// addNotify adds a verify future that waits for the follower.
+func (s *followerReplication) addNotify(v *verifyFuture) {
 	s.notifyLock.Lock()
-	n := s.notify
-	s.notify = make(map[*verifyFuture]struct{})
+	s.lastNotify++
+	s.notify[v] = s.lastNotify
+	s.notifyLock.Unlock()
+}
+
+// notifyMark returns which verify futures the answer to a request can confirm:
+// those that wait now. It must be called before the request is sent, and the
+// result goes to notifyLeader with the answer.
+//
+// An answer proves only that we were the leader after the request was sent. It
+// can arrive much later, for example after a pause of this machine, when there
+// is a new leader already. So it says nothing about a future that was added
+// after the request was sent.
+func (s *followerReplication) notifyMark() uint64 {
+	s.notifyLock.Lock()
+	defer s.notifyLock.Unlock()
+	return s.lastNotify
+}
+
+// notifyLeader tells the verify futures up to the mark of a request that the
+// follower has accepted it, and so believes we are still the leader. The others
+// go on waiting: adding them has triggered a heartbeat that is still to be sent.
+func (s *followerReplication) notifyLeader(mark uint64) {
+	s.notifyFutures(true, mark)
+}
+
+// notifyNotLeader tells all the waiting verify futures that the follower knows
+// a newer term. That stays true, so it does not matter when they were added.
+func (s *followerReplication) notifyNotLeader() {
+	s.notifyFutures(false, math.MaxUint64)
+}
+
+func (s *followerReplication) notifyFutures(leader bool, mark uint64) {
+	// Clear the waiting notifies minimizing lock time
+	var ready []*verifyFuture
+	s.notifyLock.Lock()
+	for v, number := range s.notify {
+		if number <= mark {
+			ready = append(ready, v)
+			delete(s.notify, v)
+		}
+	}
 	s.notifyLock.Unlock()
 
 	// Submit our votes
-	for v := range n {
+	for _, v := range ready {
 		v.vote(leader)
 	}
 }
@@ -205,6 +247,7 @@ func (r *Raft) replicateTo(s *followerReplication, lastIndex uint64) (shouldStop
 	var resp AppendEntriesResponse
 	var start time.Time
 	var peer Server
+	var mark uint64
 
 START:
 	// Prevent an excessive retry rate on errors
@@ -227,6 +270,7 @@ START:
 	}
 
 	// Make the RPC call
+	mark = s.notifyMark()
 	start = time.Now()
 	if err := r.trans.AppendEntries(peer.ID, peer.Address, &req, &resp); err != nil {
 		r.logger.Error("failed to appendEntries to", "peer", peer, "error", err)
@@ -247,7 +291,7 @@ START:
 	// Update s based on success
 	if resp.Success {
 		// Update our replication state
-		updateLastAppended(s, &req)
+		updateLastAppended(s, &req, mark)
 
 		// Clear any failures, allow pipelining
 		s.failures = 0
@@ -340,6 +384,7 @@ func (r *Raft) sendLatestSnapshot(s *followerReplication) (bool, error) {
 
 	r.logger.Info("installing snapshot on", "peer", peer.ID, "id", snapID, "size", req.Size)
 	// Make the call
+	mark := s.notifyMark()
 	start := time.Now()
 	var resp InstallSnapshotResponse
 	if err := r.trans.InstallSnapshot(peer.ID, peer.Address, &req, &resp, snapshot); err != nil {
@@ -374,7 +419,7 @@ func (r *Raft) sendLatestSnapshot(s *followerReplication) (bool, error) {
 		s.failures = 0
 
 		// Notify we are still leader
-		s.notifyAll(true)
+		s.notifyLeader(mark)
 	} else {
 		s.failures++
 		r.logger.Warn("installSnapshot rejected to", "peer", peer.ID, "id", snapID)
@@ -408,6 +453,7 @@ func (r *Raft) heartbeat(s *followerReplication, stopCh chan struct{}) {
 		peer := s.peer
 		s.peerLock.RUnlock()
 
+		mark := s.notifyMark()
 		start := time.Now()
 		if err := r.trans.AppendEntries(peer.ID, peer.Address, &req, &resp); err != nil {
 			nextBackoffTime := cappedExponentialBackoff(failureWait, failures, maxFailureScale, r.config().HeartbeatTimeout/2)
@@ -434,7 +480,12 @@ func (r *Raft) heartbeat(s *followerReplication, stopCh chan struct{}) {
 				metrics.MeasureSince([]string{"raft", "replication", "heartbeat", string(peer.ID)}, start)
 			}
 
-			s.notifyAll(resp.Success)
+			// A follower refuses a heartbeat only for a newer term.
+			if resp.Success {
+				s.notifyLeader(mark)
+			} else {
+				s.notifyNotLeader()
+			}
 		}
 	}
 }
@@ -462,8 +513,11 @@ func (r *Raft) pipelineReplicate(s *followerReplication) error {
 	stopCh := make(chan struct{})
 	finishCh := make(chan struct{})
 
+	// The notifyMark of every request in flight, by its *AppendEntriesRequest
+	var marks sync.Map
+
 	// Start a dedicated decoder. It closes the pipeline when it ends.
-	r.goFunc(func() { r.pipelineDecode(s, pipeline, stopCh, finishCh) })
+	r.goFunc(func() { r.pipelineDecode(s, pipeline, &marks, stopCh, finishCh) })
 
 	// Start pipeline sends at the last good nextIndex
 	nextIndex := atomic.LoadUint64(&s.nextIndex)
@@ -477,12 +531,12 @@ SEND:
 		case maxIndex := <-s.stopCh:
 			// Make a best effort to replicate up to this index
 			if maxIndex > 0 {
-				r.pipelineSend(s, pipeline, &nextIndex, maxIndex)
+				r.pipelineSend(s, pipeline, &marks, &nextIndex, maxIndex)
 			}
 			break SEND
 		case deferErr := <-s.triggerDeferErrorCh:
 			lastLogIdx, _ := r.getLastLog()
-			shouldStop = r.pipelineSend(s, pipeline, &nextIndex, lastLogIdx)
+			shouldStop = r.pipelineSend(s, pipeline, &marks, &nextIndex, lastLogIdx)
 			if !shouldStop {
 				deferErr.respond(nil)
 			} else {
@@ -490,10 +544,10 @@ SEND:
 			}
 		case <-s.triggerCh:
 			lastLogIdx, _ := r.getLastLog()
-			shouldStop = r.pipelineSend(s, pipeline, &nextIndex, lastLogIdx)
+			shouldStop = r.pipelineSend(s, pipeline, &marks, &nextIndex, lastLogIdx)
 		case <-randomTimeout(r.config().CommitTimeout):
 			lastLogIdx, _ := r.getLastLog()
-			shouldStop = r.pipelineSend(s, pipeline, &nextIndex, lastLogIdx)
+			shouldStop = r.pipelineSend(s, pipeline, &marks, &nextIndex, lastLogIdx)
 		}
 	}
 
@@ -508,7 +562,7 @@ SEND:
 
 // pipelineSend is used to send data over a pipeline. It is a helper to
 // pipelineReplicate.
-func (r *Raft) pipelineSend(s *followerReplication, p AppendPipeline, nextIdx *uint64, lastIndex uint64) (shouldStop bool) {
+func (r *Raft) pipelineSend(s *followerReplication, p AppendPipeline, marks *sync.Map, nextIdx *uint64, lastIndex uint64) (shouldStop bool) {
 	// Create a new append request
 	req := new(AppendEntriesRequest)
 	if err := r.setupAppendEntries(s, req, *nextIdx, lastIndex); err != nil {
@@ -516,6 +570,7 @@ func (r *Raft) pipelineSend(s *followerReplication, p AppendPipeline, nextIdx *u
 	}
 
 	// Pipeline the append entries
+	marks.Store(req, s.notifyMark())
 	if _, err := p.AppendEntries(req, new(AppendEntriesResponse)); err != nil {
 		r.logger.Error("failed to pipeline appendEntries", "peer", s.peer, "error", err)
 		return true
@@ -536,7 +591,7 @@ func (r *Raft) pipelineSend(s *followerReplication, p AppendPipeline, nextIdx *u
 // sender that waits in AppendEntries would wait there for ever: it cannot see
 // finishCh from there. The follower would get no more entries while its
 // heartbeats go on, and a shutdown would wait for the sender.
-func (r *Raft) pipelineDecode(s *followerReplication, p AppendPipeline, stopCh, finishCh chan struct{}) {
+func (r *Raft) pipelineDecode(s *followerReplication, p AppendPipeline, marks *sync.Map, stopCh, finishCh chan struct{}) {
 	defer close(finishCh)
 	defer func() { _ = p.Close() }()
 	respCh := p.Consumer()
@@ -548,6 +603,12 @@ func (r *Raft) pipelineDecode(s *followerReplication, p AppendPipeline, stopCh, 
 			s.peerLock.RUnlock()
 
 			req, resp := ready.Request(), ready.Response()
+			// For a request that we do not know the mark is 0, which confirms
+			// nothing.
+			var mark uint64
+			if m, ok := marks.LoadAndDelete(req); ok {
+				mark = m.(uint64)
+			}
 			appendStats(string(peer.ID), ready.Start(), float32(len(req.Entries)), r.noLegacyTelemetry)
 
 			// Check for a newer term, stop running
@@ -565,7 +626,7 @@ func (r *Raft) pipelineDecode(s *followerReplication, p AppendPipeline, stopCh, 
 			}
 
 			// Update our replication state
-			updateLastAppended(s, req)
+			updateLastAppended(s, req, mark)
 		case <-stopCh:
 			return
 		}
@@ -651,14 +712,14 @@ func appendStats(peer string, start time.Time, logs float32, skipLegacy bool) {
 // handleStaleTerm is used when a follower indicates that we have a stale term.
 func (r *Raft) handleStaleTerm(s *followerReplication) {
 	r.logger.Error("peer has newer term, stopping replication", "peer", s.peer)
-	s.notifyAll(false) // No longer leader
+	s.notifyNotLeader() // No longer leader
 	asyncNotifyCh(s.stepDown)
 }
 
 // updateLastAppended is used to update follower replication state after a
-// successful AppendEntries RPC.
+// successful AppendEntries RPC. mark is the notifyMark from before it was sent.
 // TODO: This isn't used during InstallSnapshot, but the code there is similar.
-func updateLastAppended(s *followerReplication, req *AppendEntriesRequest) {
+func updateLastAppended(s *followerReplication, req *AppendEntriesRequest, mark uint64) {
 	// Mark any inflight logs as committed
 	if logs := req.Entries; len(logs) > 0 {
 		last := logs[len(logs)-1]
@@ -667,5 +728,5 @@ func updateLastAppended(s *followerReplication, req *AppendEntriesRequest) {
 	}
 
 	// Notify still leader
-	s.notifyAll(true)
+	s.notifyLeader(mark)
 }
