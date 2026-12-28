@@ -620,6 +620,12 @@ func (r *Raft) pipelineDecode(s *followerReplication, p AppendPipeline, marks *s
 			if m, ok := marks.LoadAndDelete(req); ok {
 				mark = m.(uint64)
 			}
+
+			// Without an answer there was no contact. The normal mode tries again.
+			if err := ready.Error(); err != nil {
+				r.logger.Error("failed to pipeline appendEntries to", "peer", peer, "error", err)
+				return
+			}
 			appendStats(string(peer.ID), ready.Start(), float32(len(req.Entries)), r.noLegacyTelemetry)
 
 			// Check for a newer term, stop running

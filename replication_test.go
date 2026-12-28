@@ -280,14 +280,17 @@ func (p *pipelineTransport) AppendEntriesPipeline(ServerID, ServerAddress) (Appe
 }
 
 // TestRaft_PipelineReplicate_EndsWithDecoder checks that a sender that waits in
-// AppendEntries gets free when the decoder ends, for every reason it can end.
+// AppendEntries gets free when the decoder ends, for every reason it can end, and
+// that only an answer counts as a contact with the follower.
 func TestRaft_PipelineReplicate_EndsWithDecoder(t *testing.T) {
 	cases := []struct {
 		name string
 		resp AppendEntriesResponse
 		err  error
+
+		contact bool
 	}{
-		{name: "refused", resp: AppendEntriesResponse{Term: 1}},
+		{name: "refused", resp: AppendEntriesResponse{Term: 1}, contact: true},
 		{name: "failed", err: errors.New("i/o timeout")},
 		{name: "newer term", resp: AppendEntriesResponse{Term: 2}},
 	}
@@ -327,6 +330,7 @@ func TestRaft_PipelineReplicate_EndsWithDecoder(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("the sender waits for ever")
 			}
+			require.Equal(t, tc.contact, !s.LastContact().IsZero())
 		})
 	}
 }
