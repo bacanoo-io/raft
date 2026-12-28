@@ -259,6 +259,7 @@ func (t *transport) AppendEntriesPipeline(id raft.ServerID, target raft.ServerAd
 		target:   target,
 		work:     make(chan *appendEntry, 100),
 		consumer: make(chan raft.AppendFuture, 100),
+		closed:   make(chan struct{}),
 	}
 	go p.run()
 	return p, nil
@@ -271,6 +272,7 @@ type appendEntry struct {
 	err      error
 	ready    chan error
 	consumer chan raft.AppendFuture
+	closed   chan struct{}
 }
 
 func (e *appendEntry) Request() *raft.AppendEntriesRequest {
@@ -294,7 +296,10 @@ func (e *appendEntry) Error() error {
 func (e *appendEntry) Respond(err error) {
 	e.err = err
 	close(e.ready)
-	e.consumer <- e
+	select {
+	case e.consumer <- e:
+	case <-e.closed:
+	}
 }
 
 type pipeline struct {
@@ -303,12 +308,18 @@ type pipeline struct {
 	id       raft.ServerID
 	work     chan *appendEntry
 	consumer chan raft.AppendFuture
+	closed   chan struct{}
 }
 
 func (p *pipeline) run() {
-	for ap := range p.work {
-		err := p.t.AppendEntries(p.id, p.target, ap.req, ap.res)
-		ap.Respond(err)
+	for {
+		select {
+		case ap := <-p.work:
+			err := p.t.AppendEntries(p.id, p.target, ap.req, ap.res)
+			ap.Respond(err)
+		case <-p.closed:
+			return
+		}
 	}
 }
 
@@ -321,9 +332,15 @@ func (p *pipeline) AppendEntries(args *raft.AppendEntriesRequest, resp *raft.App
 		start:    time.Now(),
 		ready:    make(chan error),
 		consumer: p.consumer,
+		closed:   p.closed,
 	}
-	p.work <- e
-	return e, nil
+	// The leader closes the pipeline while this may wait, or before it.
+	select {
+	case p.work <- e:
+		return e, nil
+	case <-p.closed:
+		return nil, raft.ErrPipelineShutdown
+	}
 }
 
 func (p *pipeline) Consumer() <-chan raft.AppendFuture {
@@ -332,6 +349,6 @@ func (p *pipeline) Consumer() <-chan raft.AppendFuture {
 
 // Closes pipeline and cancels all inflight RPCs
 func (p *pipeline) Close() error {
-	close(p.work)
+	close(p.closed)
 	return nil
 }

@@ -453,7 +453,6 @@ func (r *Raft) pipelineReplicate(s *followerReplication) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = pipeline.Close() }()
 
 	// Log start and stop of pipeline
 	r.logger.Info("pipelining replication", "peer", peer)
@@ -463,7 +462,7 @@ func (r *Raft) pipelineReplicate(s *followerReplication) error {
 	stopCh := make(chan struct{})
 	finishCh := make(chan struct{})
 
-	// Start a dedicated decoder
+	// Start a dedicated decoder. It closes the pipeline when it ends.
 	r.goFunc(func() { r.pipelineDecode(s, pipeline, stopCh, finishCh) })
 
 	// Start pipeline sends at the last good nextIndex
@@ -531,8 +530,15 @@ func (r *Raft) pipelineSend(s *followerReplication, p AppendPipeline, nextIdx *u
 }
 
 // pipelineDecode is used to decode the responses of pipelined requests.
+//
+// It closes the pipeline when it ends, for whatever reason. Nobody takes the
+// responses any more then, so the transport takes no further request, and a
+// sender that waits in AppendEntries would wait there for ever: it cannot see
+// finishCh from there. The follower would get no more entries while its
+// heartbeats go on, and a shutdown would wait for the sender.
 func (r *Raft) pipelineDecode(s *followerReplication, p AppendPipeline, stopCh, finishCh chan struct{}) {
 	defer close(finishCh)
+	defer func() { _ = p.Close() }()
 	respCh := p.Consumer()
 	for {
 		select {

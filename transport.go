@@ -118,7 +118,9 @@ type AppendPipeline interface {
 	// response futures when they are ready.
 	Consumer() <-chan AppendFuture
 
-	// Close closes the pipeline and cancels all inflight RPCs
+	// Close closes the pipeline and cancels all inflight RPCs. It is called
+	// while another goroutine may be in AppendEntries. Neither that call nor a
+	// later one may block or panic then.
 	Close() error
 }
 

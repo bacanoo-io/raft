@@ -5,9 +5,13 @@ package raft
 
 import (
 	"bytes"
+	"io"
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -319,5 +323,92 @@ func TestTransport_EncodeDecode(t *testing.T) {
 		if dec != local {
 			t.Fatalf("enc/dec fail: %v %v", dec, local)
 		}
+	}
+}
+
+// TestTransport_AppendEntriesPipeline_Close checks what raft needs from Close:
+// another goroutine calls it while AppendEntries waits, and AppendEntries can
+// be called once more after it. Neither may block or panic.
+func TestTransport_AppendEntriesPipeline_Close(t *testing.T) {
+	inmem := func(t *testing.T) (LoopbackTransport, LoopbackTransport) {
+		addr1, trans1 := NewInmemTransportWithTimeout("", time.Minute)
+		addr2, trans2 := NewInmemTransportWithTimeout("", time.Minute)
+		trans1.Connect(addr2, trans2)
+		trans2.Connect(addr1, trans1)
+		return trans1, trans2
+	}
+	tcp := func(t *testing.T) (Transport, Transport) {
+		trans1, err := NewTCPTransport("127.0.0.1:0", nil, 2, time.Minute, io.Discard)
+		require.NoError(t, err)
+		trans2, err := NewTCPTransport("127.0.0.1:0", nil, 2, time.Minute, io.Discard)
+		require.NoError(t, err)
+		return trans1, trans2
+	}
+	cases := []struct {
+		name  string
+		trans func(t *testing.T) (Transport, Transport)
+		size  int  // of the entry in each request
+		write bool // the sender waits in the write to the connection
+	}{
+		{name: "inmem", trans: func(t *testing.T) (Transport, Transport) { return inmem(t) }},
+		{name: "tcp waits for the decoder", trans: tcp},
+		// More than the buffers of a socket hold.
+		{name: "tcp waits in the write", trans: tcp, size: 16 << 20, write: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Nobody answers the requests that arrive at trans1.
+			trans1, trans2 := tc.trans(t)
+			defer func() {
+				_ = trans1.(WithClose).Close()
+				_ = trans2.(WithClose).Close()
+			}()
+			pipeline, err := trans2.AppendEntriesPipeline("id1", trans1.LocalAddr())
+			require.NoError(t, err)
+
+			args := makeAppendRPC()
+			args.Entries[0].Data = make([]byte, tc.size)
+			var sent atomic.Int32
+			errCh := make(chan error, 1)
+			go func() {
+				for {
+					if _, err := pipeline.AppendEntries(&args, new(AppendEntriesResponse)); err != nil {
+						errCh <- err
+						return
+					}
+					sent.Add(1)
+				}
+			}()
+
+			// Wait until the sender does not get further.
+			before := int32(-1)
+			require.Eventually(t, func() bool {
+				n := sent.Load()
+				stands := n == before
+				before = n
+				return stands
+			}, 10*time.Second, 200*time.Millisecond)
+			select {
+			case err := <-errCh:
+				t.Fatalf("the sender ended before the close: %v", err)
+			default:
+			}
+
+			require.NoError(t, pipeline.Close())
+			select {
+			case err := <-errCh:
+				if tc.write {
+					require.NotErrorIs(t, err, ErrPipelineShutdown)
+				} else {
+					require.ErrorIs(t, err, ErrPipelineShutdown)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("AppendEntries still waits after Close")
+			}
+			require.NoError(t, pipeline.Close(), "second close")
+
+			_, err = pipeline.AppendEntries(&args, new(AppendEntriesResponse))
+			require.Error(t, err, "AppendEntries after Close")
+		})
 	}
 }
