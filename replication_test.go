@@ -583,6 +583,71 @@ func TestRaft_VerifyLeader_DuringHeartbeat(t *testing.T) {
 	}
 }
 
+// TestRaft_VerifyLeader_Nonvoter checks that only voters confirm the leader, as the
+// quorum is one of the voters, and that every server can say that there is a newer one.
+func TestRaft_VerifyLeader_Nonvoter(t *testing.T) {
+	setup := func(t *testing.T, leader ServerSuffrage, others ...Server) *Raft {
+		_, trans := NewInmemTransport("")
+		conf := inmemConfig(t)
+		conf.LocalID = "leader"
+		conf.skipStartup = true
+		store := NewInmemStore()
+		r, err := NewRaft(conf, &MockFSM{}, store, store, NewInmemSnapshotStore(), trans)
+		require.NoError(t, err)
+		r.setCurrentTerm(1)
+		servers := append([]Server{{ID: "leader", Suffrage: leader}}, others...)
+		r.setLatestConfiguration(Configuration{Servers: servers}, 1)
+		r.setupLeaderState()
+		for _, peer := range others {
+			r.leaderState.replState[peer.ID] = &followerReplication{
+				peer:     peer,
+				notify:   make(map[*verifyFuture]notifyEntry),
+				notifyCh: make(chan struct{}, 1),
+			}
+		}
+		return r
+	}
+	verify := func(r *Raft) *verifyFuture {
+		v := &verifyFuture{}
+		v.init()
+		r.verifyLeader(v)
+		return v
+	}
+	confirm := func(r *Raft, id ServerID) {
+		s := r.leaderState.replState[id]
+		s.notifyLeader(s.notifyMark())
+	}
+	voter, nonvoter := Server{ID: "b"}, Server{ID: "n", Suffrage: Nonvoter}
+
+	t.Run("does not confirm", func(t *testing.T) {
+		r := setup(t, Voter, voter, Server{ID: "c"}, nonvoter)
+		v := verify(r)
+		confirm(r, "n")
+		require.Empty(t, r.verifyCh)
+		confirm(r, "b")
+		require.Len(t, r.verifyCh, 1)
+		require.Same(t, v, <-r.verifyCh)
+		require.GreaterOrEqual(t, v.votes, v.quorumSize)
+	})
+	t.Run("says that there is a newer leader", func(t *testing.T) {
+		r := setup(t, Voter, voter, Server{ID: "c"}, nonvoter)
+		v := verify(r)
+		r.leaderState.replState["n"].notifyNotLeader()
+		require.Len(t, r.verifyCh, 1)
+		require.Same(t, v, <-r.verifyCh)
+		require.Less(t, v.votes, v.quorumSize)
+	})
+	t.Run("a leader that lost its vote", func(t *testing.T) {
+		r := setup(t, Nonvoter, voter)
+		v := verify(r)
+		require.False(t, v.responded)
+		confirm(r, "b")
+		require.Len(t, r.verifyCh, 1)
+		require.Same(t, v, <-r.verifyCh)
+		require.GreaterOrEqual(t, v.votes, v.quorumSize)
+	})
+}
+
 // snapshotTransport calls a function while a snapshot is on its way.
 type snapshotTransport struct {
 	*InmemTransport
@@ -613,7 +678,7 @@ func TestRaft_VerifyLeader_Snapshot(t *testing.T) {
 		peer:        Server{ID: "b"},
 		commitment:  r.leaderState.commitment,
 		currentTerm: 1,
-		notify:      make(map[*verifyFuture]uint64),
+		notify:      make(map[*verifyFuture]notifyEntry),
 		notifyCh:    make(chan struct{}, 1),
 		stepDown:    r.leaderState.stepDown,
 	}

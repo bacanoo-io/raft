@@ -82,9 +82,8 @@ type followerReplication struct {
 	// this server is still leader.
 	notifyCh chan struct{}
 	// notify is a map of futures to be resolved upon receipt of an
-	// acknowledgement, then cleared from this map. The value is the number of
-	// the future, in the order in which they were added.
-	notify map[*verifyFuture]uint64
+	// acknowledgement, then cleared from this map.
+	notify map[*verifyFuture]notifyEntry
 	// lastNotify is the number of the future that was added last.
 	lastNotify uint64
 	// notifyLock protects 'notify' and 'lastNotify'.
@@ -99,11 +98,21 @@ type followerReplication struct {
 	allowPipeline bool
 }
 
-// addNotify adds a verify future that waits for the follower.
-func (s *followerReplication) addNotify(v *verifyFuture) {
+// notifyEntry says what the answer of a follower means for a verify future.
+type notifyEntry struct {
+	// number counts the futures in the order in which they were added.
+	number uint64
+	// voter is false for a server without a vote. Its answer does not confirm
+	// the leader, but it can say that there is a newer one.
+	voter bool
+}
+
+// addNotify adds a verify future that waits for the follower. voter says whether
+// the follower had a vote when the future began.
+func (s *followerReplication) addNotify(v *verifyFuture, voter bool) {
 	s.notifyLock.Lock()
 	s.lastNotify++
-	s.notify[v] = s.lastNotify
+	s.notify[v] = notifyEntry{number: s.lastNotify, voter: voter}
 	s.notifyLock.Unlock()
 }
 
@@ -138,10 +147,12 @@ func (s *followerReplication) notifyFutures(leader bool, mark uint64) {
 	// Clear the waiting notifies minimizing lock time
 	var ready []*verifyFuture
 	s.notifyLock.Lock()
-	for v, number := range s.notify {
-		if number <= mark {
-			ready = append(ready, v)
+	for v, entry := range s.notify {
+		if entry.number <= mark {
 			delete(s.notify, v)
+			if entry.voter || !leader {
+				ready = append(ready, v)
+			}
 		}
 	}
 	s.notifyLock.Unlock()

@@ -104,6 +104,11 @@ answer that arrives, also one to an older request. When the process of the
 leader stands still for some time, such an answer can wait in its socket while
 the other servers elect a new leader. It then confirms the old leader.
 
+Only voters can confirm the leader, because the quorum is one of the voters.
+HashiCorp Raft counts the answers of non-voters too, and the leader counts itself
+also when it has no vote any more. An answer with a newer term ends the call,
+whoever sends it.
+
 Every call triggers a heartbeat at once, as before. A call that begins while a
 heartbeat is on its way waits for that one and for the next, so it can take up
 to two round trips.
