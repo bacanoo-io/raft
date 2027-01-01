@@ -15,6 +15,7 @@ BUG FIXES
 * A server that installs a snapshot deletes a log that does not have the last entry of the snapshot. Before, entries of a lost leader stayed there, and the server could send them later as committed ones. If the server ends before the log is deleted, it deletes it at its next start. If the log cannot be deleted, the server waits and tries again. At a start, `NewRaft` returns the error. A log that an older version left, and that has the last entry of a later snapshot of the server itself, cannot be told from a right one. It stays until it is compacted.
 * A log store without gaps keeps the right entries behind an installed snapshot. Before, they were deleted.
 * `FileSnapshotStore` keeps a snapshot that was just written, also if it already has as many newer ones as it keeps. Before, a server that had to go back to an older state could never do it.
+* `LogCache` keeps the cause of an error when an entry cannot be stored, so `errors.Is` finds it in the error of an `Apply`.
 * A follower keeps its own state if the leader sends an older snapshot. Before, it forgot entries that it had confirmed, so a confirmed write could be lost, or it refused each later entry. It goes back only if an entry of the leader proves that its state was never committed, as after a recovery by hand of servers that did not have the same entries. Then it also deletes the snapshots of that state, if the store is a `SnapshotRemover`, as `FileSnapshotStore` is.
 
 # 1.7.0 (June 5th, 2024)

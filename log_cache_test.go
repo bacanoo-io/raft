@@ -149,3 +149,22 @@ func TestLogCacheWithBackendStoreError(t *testing.T) {
 		t.Fatalf("Should have returned not found, got err=%v out=%+v", err, out)
 	}
 }
+
+// Who reads the error of an Apply can see why its entry was not stored.
+func TestLogCache_KeepsTheCause(t *testing.T) {
+	cause := errors.New("no room")
+	c, err := NewLogCache(4, refusingStore{NewInmemStore(), cause})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.StoreLog(&Log{Index: 1}); !errors.Is(err, cause) {
+		t.Fatalf("the cause is lost: %v", err)
+	}
+}
+
+type refusingStore struct {
+	LogStore
+	err error
+}
+
+func (s refusingStore) StoreLogs([]*Log) error { return s.err }
