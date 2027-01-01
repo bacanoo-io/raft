@@ -10,6 +10,7 @@ BUG FIXES
 * A follower commits only entries that the request of the leader has compared with its log.
 * A server that installs a snapshot deletes a log that does not have the last entry of the snapshot. Before, entries of a lost leader stayed there, and the server could send them later as committed ones. If the server ends before the log is deleted, it deletes it at its next start. If the log cannot be deleted, the server waits and tries again. At a start, `NewRaft` returns the error. A log that an older version left, and that has the last entry of a later snapshot of the server itself, cannot be told from a right one. It stays until it is compacted.
 * A log store without gaps keeps the right entries behind an installed snapshot. Before, they were deleted.
+* A follower keeps its own state if the leader sends an older snapshot. Before, it forgot entries that it had confirmed, so a confirmed write could be lost, or it refused each later entry. One case is left: a server that has just started and does not know yet what is committed still takes the older snapshot. Both changes have to be used together.
 
 # 1.7.0 (June 5th, 2024)
 

@@ -124,6 +124,18 @@ func (r *raftState) setLastSnapshot(index, term uint64) {
 	r.lastLock.Unlock()
 }
 
+// advanceLastSnapshot sets the last snapshot, but never back. It reports whether
+// it is set.
+func (r *raftState) advanceLastSnapshot(index, term uint64) bool {
+	r.lastLock.Lock()
+	defer r.lastLock.Unlock()
+	if index < r.lastSnapshotIndex {
+		return false
+	}
+	r.lastSnapshotIndex, r.lastSnapshotTerm = index, term
+	return true
+}
+
 func (r *raftState) getCommitIndex() uint64 {
 	return atomic.LoadUint64(&r.commitIndex)
 }

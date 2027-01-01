@@ -200,7 +200,10 @@ func (r *Raft) takeSnapshot() (string, error) {
 	}
 
 	// Update the last stable snapshot info.
-	r.setLastSnapshot(snapReq.index, snapReq.term)
+	// A newer one of the leader can have been installed meanwhile.
+	if !r.advanceLastSnapshot(snapReq.index, snapReq.term) {
+		return sink.ID(), nil
+	}
 
 	// Compact the logs.
 	if err := r.compactLogs(snapReq.index); err != nil {

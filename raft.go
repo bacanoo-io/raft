@@ -1930,6 +1930,18 @@ func (r *Raft) installSnapshot(rpc RPC, req *InstallSnapshotRequest) {
 		r.setLeader(r.trans.DecodePeer(req.Leader), ServerID(req.ID))
 	}
 
+	// The leader goes back when we could not store its entries, and can offer a
+	// snapshot older than our state. We must not go back with it: we have confirmed
+	// the entries between the two, and our log need not have them any more. (A state
+	// with more than the committed entries is one that a user restored on us as the
+	// leader. The snapshot of the next leader may replace it.)
+	if applied := r.getLastApplied(); req.LastLogIndex < applied && applied <= r.getCommitIndex() {
+		r.logger.Info("our state is newer than the snapshot of the leader", "index", applied, "leader-index", req.LastLogIndex)
+		resp.Success = true
+		r.setLastContact()
+		return
+	}
+
 	// Create a new snapshot
 	var reqConfiguration Configuration
 	var reqConfigurationIndex uint64

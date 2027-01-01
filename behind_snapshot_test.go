@@ -37,6 +37,7 @@ type followerDisk struct {
 	unread   uint64 // the entry at this index cannot be read
 	keep     int    // so many deletions fail, and leave a half of the range
 	noGaps   bool   // the log cannot have a gap
+	hold     func() // called once, when the next snapshot begins
 }
 
 func (d *followerDisk) IsMonotonic() bool { return d.noGaps }
@@ -134,6 +135,13 @@ func (d *followerDisk) Open(id string) (*SnapshotMeta, io.ReadCloser, error) {
 func (d *followerDisk) Create(version SnapshotVersion, index, term uint64, configuration Configuration,
 	configurationIndex uint64, trans Transport) (SnapshotSink, error) {
 	d.lock.Lock()
+	hold := d.hold
+	d.hold = nil
+	d.lock.Unlock()
+	if hold != nil {
+		hold()
+	}
+	d.lock.Lock()
 	defer d.lock.Unlock()
 	if d.ended {
 		return nil, errDisk
@@ -155,6 +163,7 @@ type followerServer struct {
 type followerCluster struct {
 	t       *testing.T
 	servers []*followerServer
+	wrap    func(*followerServer) FSM
 }
 
 func newFollowerCluster(t *testing.T, size int, change func(*Config)) *followerCluster {
@@ -211,6 +220,9 @@ func (c *followerCluster) start(servers ...*followerServer) {
 		_, s.trans = NewInmemTransportWithTimeout(s.addr, 500*time.Millisecond)
 		s.cut = false
 		fsm := FSM(s.fsm)
+		if c.wrap != nil {
+			fsm = c.wrap(s)
+		}
 		r, err := NewRaft(s.conf, fsm, s.disk, s.disk, s.disk, s.trans)
 		require.NoError(c.t, err)
 		s.raft = r
@@ -850,13 +862,350 @@ func TestRaft_BehindSnapshot_LeadsWithOldEntries(t *testing.T) {
 	}
 }
 
+// The leader went back so far that it sends its snapshot, but the follower has a
+// newer one, and its log no longer has the entries between the two.
+func TestRaft_BehindSnapshot_OlderOneOfTheLeader(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			f := newAskedFollower(t, nil)
+			s := f.server
+			require.True(t, f.send(asked{20, 3}, askedRun(21, 24, 3), 24))
+			require.True(t, eventually(10*time.Second, func() bool { return len(s.state()) == 5 }))
+			require.NoError(t, s.raft.Snapshot().Error())
+			require.Empty(t, f.log())
+			before := s.state()
+			if restart {
+				f.cluster.stop(s)
+				f.cluster.start(s)
+				f.trans.Connect(s.addr, s.trans)
+				// The leader tells it what is committed.
+				require.True(t, f.send(asked{24, 3}, nil, 24))
+			}
+			r := s.raft
+
+			require.True(t, f.install(asked{22, 3}))
+			require.Equal(t, before, s.state(), "the state went back")
+			require.Equal(t, uint64(24), r.getLastApplied())
+			// The others could lose all that this server alone still has.
+			var vote RequestVoteResponse
+			require.NoError(t, f.trans.RequestVote(s.id, s.addr, &RequestVoteRequest{
+				RPCHeader:    RPCHeader{ProtocolVersion: 3, ID: []byte(f.leader.id), Addr: []byte(f.leader.addr)},
+				Term:         9,
+				LastLogIndex: 22, LastLogTerm: 3,
+				LeadershipTransfer: true,
+			}, &vote))
+			require.False(t, vote.Granted, "it votes for a server without the entries that it confirmed")
+
+			require.True(t, f.send(asked{22, 3}, askedRun(23, 25, 3), 25))
+			require.Equal(t, askedRun(25, 25, 3), f.log())
+			want := append(slices.Clone(before), "25 of term 3")
+			require.True(t, eventually(10*time.Second, func() bool { return slices.Equal(want, s.state()) }))
+		})
+	}
+}
+
+// The snapshot of the leader comes while the follower writes its own.
+func TestRaft_BehindSnapshot_OwnOneInProgress(t *testing.T) {
+	// start gives a follower that has applied all up to 24. Its own snapshot has
+	// begun and ends with the returned function.
+	start := func(t *testing.T) (*askedFollower, func()) {
+		f := newAskedFollower(t, nil)
+		s := f.server
+		require.True(t, f.send(asked{20, 3}, askedRun(21, 24, 3), 24))
+		require.True(t, eventually(10*time.Second, func() bool { return len(s.state()) == 5 }))
+		begun, goOn, done := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+		s.disk.lock.Lock()
+		s.disk.hold = func() { close(begun); <-goOn }
+		s.disk.lock.Unlock()
+		go func() { done <- s.raft.Snapshot().Error() }()
+		<-begun
+		return f, func() {
+			close(goOn)
+			require.NoError(t, <-done)
+		}
+	}
+
+	t.Run("the one of the leader is older", func(t *testing.T) {
+		f, end := start(t)
+		before := f.server.state()
+		ok := f.install(asked{22, 3})
+		end()
+		require.True(t, ok)
+		require.True(t, f.send(asked{22, 3}, askedRun(23, 25, 3), 25))
+		want := append(slices.Clone(before), "25 of term 3")
+		require.True(t, eventually(10*time.Second, func() bool { return slices.Equal(want, f.server.state()) }), "%s", f.server)
+	})
+
+	t.Run("the one of the leader is newer", func(t *testing.T) {
+		f, end := start(t)
+		ok := f.install(asked{30, 4})
+		end()
+		require.True(t, ok)
+		index, term := f.server.raft.getLastSnapshot()
+		require.Equal(t, asked{30, 4}, asked{index, term}, "the last snapshot went back")
+		require.True(t, f.send(asked{30, 4}, askedRun(31, 31, 4), 31))
+		want := []string{"snapshot of the leader", "31 of term 4"}
+		require.True(t, eventually(10*time.Second, func() bool { return slices.Equal(want, f.server.state()) }), "%s", f.server)
+	})
+}
+
+// The state of the follower can be one that no majority has: a user restored it
+// here, and the leadership was lost. The follower cannot know it, so it takes
+// each snapshot of the leader.
+func TestRaft_BehindSnapshot_UncommittedStateIsReplaced(t *testing.T) {
+	f := newAskedFollower(t, nil)
+	require.True(t, f.install(asked{15, 4}))
+	require.Equal(t, []string{"snapshot of the leader"}, f.server.state())
+	require.Equal(t, uint64(15), f.server.raft.getLastApplied())
+}
+
+// agreed holds what the state machines got at each index. All have to get the
+// same, at each moment and not only at the end.
+type agreed struct {
+	lock  sync.Mutex
+	at    map[uint64]string
+	wrong []string
+}
+
+func (a *agreed) check(who string, l *Log, known bool) {
+	a.lock.Lock()
+	defer a.lock.Unlock()
+	text := fmt.Sprintf("%s (term %d)", l.Data, l.Term)
+	if old, ok := a.at[l.Index]; ok && old != text || !ok && known {
+		a.wrong = append(a.wrong, fmt.Sprintf("%s has %s at %d, and not %q", who, text, l.Index, old))
+	}
+}
+
+type agreedFSM struct {
+	*MockFSM
+	who string
+	a   *agreed
+}
+
+func (f *agreedFSM) Apply(l *Log) any {
+	f.a.check("the state of "+f.who, l, false)
+	f.a.lock.Lock()
+	f.a.at[l.Index] = fmt.Sprintf("%s (term %d)", l.Data, l.Term)
+	f.a.lock.Unlock()
+	return f.MockFSM.Apply(l)
+}
+
+// checkLog looks for entries that a server would send as committed, and that are
+// not the ones of the state machines. At the end these have got all of them.
+func (a *agreed) checkLog(s *followerServer, end bool) {
+	if s.raft == nil {
+		return
+	}
+	commit := s.raft.getCommitIndex()
+	s.disk.lock.Lock()
+	defer s.disk.lock.Unlock()
+	for i, l := range s.disk.logs {
+		if i <= commit && l.Type == LogCommand {
+			a.check("the log of "+string(s.id), l, end)
+		}
+	}
+}
+
+// Leaders are lost with entries that nobody else gets. They come back when the
+// others have cut their logs, get a snapshot, take their own, and lead, while
+// other servers are far behind.
+func TestRaft_BehindSnapshot_RandomLostLeaders(t *testing.T) {
+	// If the log stays when a snapshot is installed, most of these fail.
+	for _, seed := range []int64{1, 2, 3, 4, 5, 6, 7, 8} {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			t.Parallel()
+			randomLostLeaders(t, seed)
+		})
+	}
+}
+
+func randomLostLeaders(t *testing.T, seed int64) {
+	rnd := rand.New(rand.NewSource(seed))
+	size := 3 + 2*rnd.Intn(2)
+	keeps := []uint64{0, 2, 4, 8, 16, 10240}
+	c := newFollowerCluster(t, size, func(conf *Config) {
+		conf.TrailingLogs = keeps[rnd.Intn(len(keeps))]
+		conf.MaxAppendEntries, conf.SnapshotThreshold = []int{2, 4, 64}[rnd.Intn(3)], 1<<40
+	})
+	a := &agreed{at: map[uint64]string{}}
+	c.wrap = func(s *followerServer) FSM { return &agreedFSM{s.fsm, string(s.id), a} }
+	c.start(c.servers...)
+
+	var story, confirmed []string
+	say := func(f string, v ...any) { story = append(story, fmt.Sprintf(f, v...)) }
+	tell := func() string { return fmt.Sprintf("size %d\n%s%s", size, fmt.Sprint(story), c) }
+	written := 0
+	write := func(n int) {
+		for range n {
+			written++
+			entry := fmt.Sprintf("w%d", written)
+			if !c.write(300*time.Millisecond, entry) {
+				say("%s not confirmed", entry)
+				return
+			}
+			confirmed = append(confirmed, entry)
+		}
+	}
+	up := func() (n int) {
+		for _, s := range c.servers {
+			if s.raft != nil && !s.cut {
+				n++
+			}
+		}
+		return n
+	}
+	keep := func(s *followerServer, n uint64) {
+		rc := s.raft.ReloadableConfig()
+		rc.TrailingLogs = n
+		require.NoError(t, s.raft.ReloadConfig(rc))
+	}
+	lose := func(l *followerServer) {
+		c.cutOff(l)
+		n := 1 + rnd.Intn(8)
+		for range n {
+			written++
+			l.raft.Apply([]byte(fmt.Sprintf("lost%d", written)), 20*time.Millisecond)
+		}
+		if rnd.Intn(2) == 0 {
+			time.Sleep(5 * time.Millisecond)
+			c.stop(l)
+		}
+		say("%s is lost with %d entries", l.id, n)
+		eventually(1500*time.Millisecond, func() bool { return c.leader() != nil })
+		write(1 + rnd.Intn(8))
+	}
+	comeBack := func(l *followerServer) {
+		if behind := c.servers[rnd.Intn(size)]; behind != l && behind.raft != nil && up() > size/2+1 {
+			c.cutOff(behind)
+			say("%s cut off", behind.id)
+		}
+		for _, o := range c.others(l) {
+			if o.raft != nil && !o.cut {
+				keep(o, uint64(rnd.Intn(3)))
+				_ = o.raft.Snapshot().Error()
+			}
+		}
+		if l.raft == nil {
+			c.start(l)
+		}
+		keep(l, 10240)
+		if rnd.Intn(2) == 0 {
+			l.disk.lock.Lock()
+			l.disk.keep = 1 + rnd.Intn(12) // the last ones come after seconds
+			l.disk.lock.Unlock()
+			say("%s cannot delete", l.id)
+		}
+		l.cut = false
+		c.connect()
+		if rnd.Intn(4) == 0 {
+			// It ends somewhere between the snapshot and its answer.
+			time.Sleep(time.Duration(rnd.Intn(60)) * time.Millisecond)
+			c.stop(l)
+			c.start(l)
+			say("%s ends and starts", l.id)
+		}
+		write(1 + rnd.Intn(6))
+		eventually(time.Second, func() bool {
+			n := c.leader()
+			return n != nil && l.raft.getLastApplied() >= n.raft.getCommitIndex()
+		})
+		if rnd.Intn(3) > 0 {
+			say("%s is back, snapshot: %v", l.id, l.raft.Snapshot().Error())
+		}
+		if n := c.leader(); n != nil && n != l {
+			say("%s hands over to %s: %v", n.id, l.id, n.raft.LeadershipTransferToServer(l.id, l.addr).Error())
+		}
+	}
+	for range 45 {
+		s := c.servers[rnd.Intn(size)]
+		switch op := rnd.Intn(24); {
+		case op < 8:
+			write(1 + rnd.Intn(6))
+		case op < 11:
+			if l := c.leader(); l != nil && up() > size/2 {
+				lose(l)
+				if rnd.Intn(2) == 0 {
+					comeBack(l)
+				}
+			}
+		case op < 13: // the others stay as they are
+			if s.raft == nil {
+				c.start(s)
+				say("%s starts", s.id)
+			} else if s.cut {
+				s.cut = false
+				c.connect()
+				say("%s connected", s.id)
+			}
+		case op < 15 && s.raft != nil && up() > size/2+1:
+			c.stop(s)
+			say("%s ends", s.id)
+		case op < 18 && s.raft != nil:
+			say("%s snapshot: %v", s.id, s.raft.Snapshot().Error())
+		case op < 20 && s.raft != nil:
+			// A long one. Meanwhile the server can get the one of the leader.
+			wait := time.Duration(rnd.Intn(300)) * time.Millisecond
+			s.disk.lock.Lock()
+			s.disk.hold = func() { time.Sleep(wait) }
+			s.disk.lock.Unlock()
+			_ = s.raft.Snapshot()
+			say("%s begins a snapshot", s.id)
+		case op < 22:
+			if l := c.leader(); l != nil {
+				say("%s hands over: %v", l.id, l.raft.LeadershipTransfer().Error())
+			}
+		case op < 23 && s.raft != nil:
+			n := keeps[rnd.Intn(len(keeps))]
+			keep(s, n)
+			say("%s keeps %d", s.id, n)
+		case op == 23:
+			s.disk.lock.Lock()
+			s.disk.failNext, s.disk.keep = rnd.Intn(6), rnd.Intn(3)
+			say("the disk of %s fails: %d writes, %d deletions", s.id, s.disk.failNext, s.disk.keep)
+			s.disk.lock.Unlock()
+		}
+		time.Sleep(time.Duration(rnd.Intn(50)) * time.Millisecond)
+		a.checkLog(s, false)
+	}
+	for _, s := range c.servers {
+		s.cut = false
+		if s.raft == nil {
+			c.start(s)
+		}
+	}
+	c.connect()
+	require.True(t, eventually(20*time.Second, func() bool { return c.write(5*time.Second, "last") }), "no write is possible: %s", tell())
+	same := eventually(40*time.Second, func() bool {
+		for _, s := range c.servers[1:] {
+			if !slices.Equal(s.state(), c.servers[0].state()) {
+				return false
+			}
+		}
+		return true
+	})
+	for _, s := range c.servers {
+		a.checkLog(s, true)
+	}
+	a.lock.Lock()
+	defer a.lock.Unlock()
+	require.Empty(t, a.wrong, tell())
+	require.True(t, same, "the states differ: %s", tell())
+	count := map[string]int{}
+	for _, e := range c.servers[0].state() {
+		count[e]++
+	}
+	for _, e := range confirmed {
+		require.Equal(t, 1, count[e], "%s: %s", e, tell())
+	}
+}
+
 // Ends, cuts, handovers, snapshots and faults of the disk in any order. At the
 // end all servers live. Then a write has to succeed, the states have to be the
 // same, and each confirmed write has to be there once.
 func TestRaft_BehindSnapshot_Random(t *testing.T) {
 	// Where a follower compares only with its log, a server stays behind with
 	// most of these. Times differ, so a seed is not an exact repeat.
-	for _, seed := range []int64{1062, 1116, 1338, 1534, 1623, 1708, 1806, 1993, 1088, 1219, 1594, 1735} {
+	for _, seed := range []int64{1062, 1116, 1338, 1534, 1623, 1708, 1806, 1993, 1086, 1219, 1594, 1735} {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
 			t.Parallel()
 			randomFollowers(t, seed)
