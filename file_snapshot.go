@@ -364,6 +364,12 @@ func (f *FileSnapshotStore) Open(id string) (*SnapshotMeta, io.ReadCloser, error
 
 // ReapSnapshots reaps any snapshots beyond the retain count.
 func (f *FileSnapshotStore) ReapSnapshots() error {
+	return f.reapSnapshots("")
+}
+
+// reapSnapshots does not touch the snapshot with the ID written. Who has just
+// written it needs it, also if there are newer ones.
+func (f *FileSnapshotStore) reapSnapshots(written string) error {
 	snapshots, err := f.getSnapshots()
 	if err != nil {
 		f.logger.Error("failed to get snapshots", "error", err)
@@ -371,6 +377,9 @@ func (f *FileSnapshotStore) ReapSnapshots() error {
 	}
 
 	for i := f.retain; i < len(snapshots); i++ {
+		if snapshots[i].ID == written {
+			continue
+		}
 		path := filepath.Join(f.path, snapshots[i].ID)
 		f.logger.Info("reaping snapshot", "path", path)
 		if err := os.RemoveAll(path); err != nil {
@@ -439,7 +448,7 @@ func (s *FileSnapshotSink) Close() error {
 	}
 
 	// Reap any old snapshots
-	if err := s.store.ReapSnapshots(); err != nil {
+	if err := s.store.reapSnapshots(s.meta.ID); err != nil {
 		return err
 	}
 

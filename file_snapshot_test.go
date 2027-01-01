@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"runtime"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestFileSnapshotStoreImpl(t *testing.T) {
@@ -193,6 +195,37 @@ func TestFileSS_CancelSnapshot(t *testing.T) {
 	if len(snaps) != 0 {
 		t.Fatalf("did not expect any snapshots: %v", snaps)
 	}
+}
+
+// A server can have to go back to an older state. Then the older snapshot is the
+// one that it needs.
+func TestFileSS_KeepsTheOneJustWritten(t *testing.T) {
+	store, err := NewFileSnapshotStoreWithLogger(t.TempDir(), 2, newTestLogger(t))
+	require.NoError(t, err)
+	_, trans := NewInmemTransport(NewInmemAddr())
+	write := func(index uint64) string {
+		sink, err := store.Create(SnapshotVersionMax, index, 3, Configuration{}, 1, trans)
+		require.NoError(t, err)
+		require.NoError(t, sink.Close())
+		return sink.ID()
+	}
+	indexes := func() (out []uint64) {
+		snaps, err := store.List()
+		require.NoError(t, err)
+		for _, snap := range snaps {
+			out = append(out, snap.Index)
+		}
+		return out
+	}
+	write(10)
+	write(11)
+	old := write(9)
+	_, source, err := store.Open(old)
+	require.NoError(t, err)
+	require.NoError(t, source.Close())
+
+	write(12)
+	require.Equal(t, []uint64{12, 11}, indexes())
 }
 
 func TestFileSS_Retention(t *testing.T) {
