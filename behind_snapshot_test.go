@@ -44,6 +44,9 @@ type followerDisk struct {
 	endsIn      int    // the server ends after so many changes, and nothing more comes here
 	hold        func() // called once, when the next snapshot begins
 
+	beforeStable func(key []byte, value uint64) // called before each number goes into the stable store
+	beforeLogs   func()                         // called before entries go into the log
+
 	configuration Configuration // of the snapshots that a test writes
 }
 
@@ -104,6 +107,12 @@ func (d *followerDisk) GetLog(index uint64, out *Log) error {
 func (d *followerDisk) StoreLog(l *Log) error { return d.StoreLogs([]*Log{l}) }
 
 func (d *followerDisk) StoreLogs(logs []*Log) error {
+	d.lock.Lock()
+	before := d.beforeLogs
+	d.lock.Unlock()
+	if before != nil {
+		before()
+	}
 	d.lock.Lock()
 	defer d.lock.Unlock()
 	if !d.change() {

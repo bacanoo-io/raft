@@ -129,8 +129,10 @@ type Raft struct {
 	// leaderAddr is the current cluster leader Address
 	leaderAddr ServerAddress
 	// LeaderID is the current cluster leader ID
-	leaderID   ServerID
-	leaderLock sync.RWMutex
+	leaderID ServerID
+	// leaderChanged is closed when the leader changes, and then there is a new one.
+	leaderChanged chan struct{}
+	leaderLock    sync.RWMutex
 
 	// leaderCh is used to notify of leadership changes
 	leaderCh chan bool
@@ -146,7 +148,6 @@ type Raft struct {
 
 	// stateDisprovedIn is the term of the leader that has other entries than our
 	// last snapshot, or 0. It has no lock: only the main thread may read or write it.
-	// A heartbeat runs beside that thread, and must not touch it.
 	stateDisprovedIn uint64
 
 	// Stores our local server ID, used to avoid sending RPCs to ourself
@@ -174,6 +175,10 @@ type Raft struct {
 
 	// RPC chan comes from the transport layer
 	rpcCh <-chan RPC
+
+	// heartbeatCh takes the heartbeats that processHeartbeat may not answer. It has
+	// no buffer, so the sender can still answer one itself while it waits.
+	heartbeatCh chan RPC
 
 	// Shutdown channel to exit, protected to prevent concurrent exits
 	shutdown     bool
@@ -583,6 +588,8 @@ func NewRaft(conf *Config, fsm FSM, logs LogStore, stable StableStore, snaps Sna
 		configurationChangeCh: make(chan *configurationChangeFuture),
 		configurations:        configurations{},
 		rpcCh:                 trans.Consumer(),
+		heartbeatCh:           make(chan RPC),
+		leaderChanged:         make(chan struct{}),
 		snapshots:             snaps,
 		userSnapshotCh:        make(chan *userSnapshotFuture),
 		userRestoreCh:         make(chan *userRestoreFuture),
