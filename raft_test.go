@@ -1724,7 +1724,8 @@ func snapshotAndRestore(t *testing.T, offset uint64, monotonicLogStore bool, res
 	}
 
 	// Ensure raft logs are removed for monotonic log stores but remain
-	// untouched for non-monotic (BoltDB) logstores.
+	// untouched for non-monotic (BoltDB) logstores of the leader. The logs of the
+	// followers do not have the last entry of the snapshot, so they are removed.
 	// When first index = 1, then logs have remained untouched.
 	// When first index is set to the next commit index / last index, then
 	// it means logs have been removed.
@@ -1736,7 +1737,7 @@ func snapshotAndRestore(t *testing.T, offset uint64, monotonicLogStore bool, res
 		require.NoError(t, err)
 		lastLogIndex, err := raftNode.logs.LastIndex()
 		require.NoError(t, err)
-		if monotonicLogStore {
+		if monotonicLogStore || raftNode != leader {
 			require.Equal(t, expected, firstLogIndex)
 		} else {
 			require.Equal(t, uint64(1), firstLogIndex)

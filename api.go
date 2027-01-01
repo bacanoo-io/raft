@@ -603,6 +603,13 @@ func NewRaft(conf *Config, fsm FSM, logs LogStore, stable StableStore, snaps Sna
 		return nil, err
 	}
 
+	// The server can have ended after it installed a snapshot and before it deleted
+	// a log that does not belong to it.
+	if err := r.dropOtherLog(false); err != nil {
+		return nil, err
+	}
+	lastLog.Index, lastLog.Term = r.getLastLog()
+
 	if err := r.restoreFromCommittedLogs(); err != nil {
 		return nil, err
 	}

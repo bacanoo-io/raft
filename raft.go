@@ -1491,6 +1491,17 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 	} else {
 		r.setLeader(r.trans.DecodePeer(a.Leader), ServerID(a.ID))
 	}
+
+	// Our last snapshot stands for the entries up to its end: our log need not have
+	// them. (An older version can have left other ones there. To delete them would
+	// delete all that we confirmed behind them.) An entry has to be one that such a
+	// snapshot can contain: terms never fall along a log. We must not confirm any
+	// other, as we would not have it.
+	snapIdx, snapTerm := r.getLastSnapshot()
+	inSnapshot := func(index, term uint64) bool {
+		return index < snapIdx && term <= snapTerm || index == snapIdx && term == snapTerm
+	}
+
 	// Verify the last log entry
 	if a.PrevLogEntry > 0 {
 		lastIdx, lastTerm := r.getLastEntry()
@@ -1498,6 +1509,8 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 		var prevLogTerm uint64
 		if a.PrevLogEntry == lastIdx {
 			prevLogTerm = lastTerm
+		} else if inSnapshot(a.PrevLogEntry, a.PrevLogTerm) {
+			prevLogTerm = a.PrevLogTerm
 		} else {
 			var prevLog Log
 			if err := r.logs.GetLog(a.PrevLogEntry, &prevLog); err != nil {
@@ -1529,7 +1542,11 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 		prevTerm := a.PrevLogTerm // of the entry before the one in the loop
 		var newEntries []*Log
 		for i, entry := range a.Entries {
-			if entry.Index > lastLogIdx {
+			if inSnapshot(entry.Index, entry.Term) {
+				prevTerm = entry.Term
+				continue
+			}
+			if entry.Index > max(lastLogIdx, snapIdx) {
 				newEntries = a.Entries[i:]
 				break
 			}
@@ -1583,10 +1600,14 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 		metrics.MeasureSince([]string{"raft", "rpc", "appendEntries", "storeLogs"}, start)
 	}
 
-	// Update the commit index
-	if a.LeaderCommitIndex > 0 && a.LeaderCommitIndex > r.getCommitIndex() {
+	// Update the commit index. It ends at the last entry of this request: behind
+	// it our log can have entries that are not in the log of the leader.
+	compared := a.PrevLogEntry
+	if n := len(a.Entries); n > 0 {
+		compared = a.Entries[n-1].Index
+	}
+	if idx := min(a.LeaderCommitIndex, compared); idx > r.getCommitIndex() {
 		start := time.Now()
-		idx := min(a.LeaderCommitIndex, r.getLastIndex())
 		r.setCommitIndex(idx)
 		if r.configurations.latestIndex <= idx {
 			r.setCommittedConfiguration(r.configurations.latest, r.configurations.latestIndex)
@@ -1992,19 +2013,95 @@ func (r *Raft) installSnapshot(rpc RPC, req *InstallSnapshotRequest) {
 	r.setLatestConfiguration(reqConfiguration, reqConfigurationIndex)
 	r.setCommittedConfiguration(reqConfiguration, reqConfigurationIndex)
 
-	// Clear old logs if r.logs is a MonotonicLogStore. Otherwise compact the
-	// logs. In both cases, log any errors and continue.
-	if mlogs, ok := r.logs.(MonotonicLogStore); ok && mlogs.IsMonotonic() {
-		if err := r.removeOldLogs(); err != nil {
-			r.logger.Error("failed to reset logs", "error", err)
+	// The snapshot is safe on the disk. With a log that does not belong to it we
+	// must neither follow nor lead, so nothing else happens until that is deleted.
+	for failures := uint64(0); ; {
+		err := r.dropOtherLog(true)
+		if err == nil {
+			break
 		}
-	} else if err := r.compactLogs(req.LastLogIndex); err != nil {
+		failures++
+		r.logger.Error("failed to delete a log that does not belong to the snapshot, trying again", "error", err)
+		select {
+		case <-time.After(backoff(failureWait, failures, maxFailureScale)):
+		case <-r.shutdownCh:
+			rpcErr = ErrRaftShutdown
+			return
+		}
+	}
+
+	// Compact the logs. Log any errors and continue.
+	if err := r.compactLogs(req.LastLogIndex); err != nil {
 		r.logger.Error("failed to compact logs", "error", err)
 	}
 
 	r.logger.Info("Installed remote snapshot")
 	resp.Success = true
 	r.setLastContact()
+}
+
+// dropOtherLog deletes the entries that do not belong to our last snapshot. A log
+// with the last entry of the snapshot is the right one below it too. Any other
+// can have entries of a lost leader there. Nobody would compare them any more,
+// and after our next own snapshot we would send them as committed ones.
+//
+// Entries that go on right behind the snapshot stay, as we can have confirmed
+// them. After a gap they are of no use next to a snapshot that the leader
+// installed. At a start such a gap says that a newer snapshot was lost: nothing is
+// deleted then, and NewRaft ends at the gap.
+//
+// This must only be called from the main thread, or before it runs. The last log
+// is set when nothing is left.
+func (r *Raft) dropOtherLog(installed bool) error {
+	first, err := r.logs.FirstIndex()
+	if err != nil {
+		return fmt.Errorf("failed to get first log index: %w", err)
+	}
+	last, err := r.logs.LastIndex()
+	if err != nil {
+		return fmt.Errorf("failed to get last log index: %w", err)
+	}
+	if last == 0 {
+		// A deletion can fail and leave nothing.
+		r.setLastLog(0, 0)
+		return nil
+	}
+	snapIdx, snapTerm := r.getLastSnapshot()
+	if snapIdx == 0 {
+		return nil
+	}
+	termAt := func(index uint64) (uint64, error) { // 0: the log does not have it
+		var entry Log
+		if err := r.logs.GetLog(index, &entry); errors.Is(err, ErrLogNotFound) {
+			return 0, nil
+		} else if err != nil {
+			return 0, fmt.Errorf("failed to get log %d: %w", index, err)
+		}
+		return entry.Term, nil
+	}
+	if term, err := termAt(snapIdx); err != nil || term == snapTerm {
+		return err
+	}
+	behind, err := termAt(snapIdx + 1)
+	if err != nil {
+		return err
+	}
+	goesOn := behind >= snapTerm
+	if goesOn {
+		last = snapIdx
+	} else if behind == 0 && last > snapIdx && !installed {
+		return nil
+	}
+	if first <= last {
+		r.logger.Info("deleting logs that do not belong to the snapshot", "from", first, "to", last)
+		if err := r.logs.DeleteRange(first, last); err != nil {
+			return fmt.Errorf("failed to delete logs: %w", err)
+		}
+	}
+	if !goesOn {
+		r.setLastLog(0, 0)
+	}
+	return nil
 }
 
 // setLastContact is used to set the last contact time to now

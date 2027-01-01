@@ -4,6 +4,13 @@ IMPROVEMENETS
 
 * Added a flag to skip legacy duplicate telemetry. [GH-630](https://github.com/hashicorp/raft/pull/630)
 
+BUG FIXES
+
+* A follower whose last snapshot came from the leader takes new entries again after a change of the leader. Before, it could refuse each request.
+* A follower commits only entries that the request of the leader has compared with its log.
+* A server that installs a snapshot deletes a log that does not have the last entry of the snapshot. Before, entries of a lost leader stayed there, and the server could send them later as committed ones. If the server ends before the log is deleted, it deletes it at its next start. If the log cannot be deleted, the server waits and tries again. At a start, `NewRaft` returns the error. A log that an older version left, and that has the last entry of a later snapshot of the server itself, cannot be told from a right one. It stays until it is compacted.
+* A log store without gaps keeps the right entries behind an installed snapshot. Before, they were deleted.
+
 # 1.7.0 (June 5th, 2024)
 
 CHANGES
