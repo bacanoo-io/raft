@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -1510,6 +1511,20 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 		return index < snapIdx && term <= snapTerm || index == snapIdx && term == snapTerm
 	}
 
+	// If the leader has another entry there, our state was never committed: a
+	// recovery by hand took entries into it that the others did not have. We can
+	// go back from such a state, and only this leader may ask for it.
+	disproves := func(index, term uint64) bool {
+		return index > 0 && index <= snapIdx && !inSnapshot(index, term)
+	}
+	if disproves(a.PrevLogEntry, a.PrevLogTerm) ||
+		slices.ContainsFunc(a.Entries, func(l *Log) bool { return disproves(l.Index, l.Term) }) {
+		r.logger.Warn("the leader has other entries than our last snapshot", "snapshot-index", snapIdx, "snapshot-term", snapTerm)
+		r.stateDisprovedIn = a.Term
+		resp.NoRetryBackoff = true
+		return
+	}
+
 	// Verify the last log entry
 	if a.PrevLogEntry > 0 {
 		lastIdx, lastTerm := r.getLastEntry()
@@ -1891,6 +1906,32 @@ func (r *Raft) requestPreVote(rpc RPC, req *RequestPreVoteRequest) {
 	resp.Granted = true
 }
 
+// removeSnapshotsAbove removes the snapshots that end behind an entry of the
+// leader, or that have another entry there.
+func (r *Raft) removeSnapshotsAbove(index, term uint64) error {
+	remover, ok := r.snapshots.(SnapshotRemover)
+	if !ok {
+		return nil
+	}
+	for {
+		// A store lists only as many as it keeps, so there can be more behind them.
+		snapshots, err := r.snapshots.List()
+		if err != nil {
+			return err
+		}
+		wrong := slices.DeleteFunc(snapshots, func(s *SnapshotMeta) bool { return s.Index <= index && s.Term <= term })
+		if len(wrong) == 0 {
+			return nil
+		}
+		for _, s := range wrong {
+			r.logger.Warn("removing a snapshot of a state that was never committed", "id", s.ID)
+			if err := remover.Remove(s.ID); err != nil {
+				return err
+			}
+		}
+	}
+}
+
 // installSnapshot is invoked when we get a InstallSnapshot RPC call.
 // We must be in the follower state for this, since it means we are
 // too far behind a leader for log replay. This must only be called
@@ -1940,10 +1981,10 @@ func (r *Raft) installSnapshot(rpc RPC, req *InstallSnapshotRequest) {
 
 	// The leader goes back when we could not store its entries, and can offer a
 	// snapshot older than our state. We must not go back with it: we have confirmed
-	// the entries between the two, and our log need not have them any more. (A state
-	// with more than the committed entries is one that a user restored on us as the
-	// leader. The snapshot of the next leader may replace it.)
-	if applied := r.getLastApplied(); req.LastLogIndex < applied && applied <= r.getCommitIndex() {
+	// the entries between the two, and our log need not have them any more. After a
+	// start we cannot tell that from a state that was never committed, until an
+	// entry of this leader disproves it. So we keep the state until then.
+	if applied := r.getLastApplied(); req.LastLogIndex < applied && r.stateDisprovedIn != req.Term {
 		r.logger.Info("our state is newer than the snapshot of the leader", "index", applied, "leader-index", req.LastLogIndex)
 		resp.Success = true
 		r.setLastContact()
@@ -2005,6 +2046,16 @@ func (r *Raft) installSnapshot(rpc RPC, req *InstallSnapshotRequest) {
 	}
 	r.logger.Info("copied to local snapshot", "bytes", n)
 
+	// The state that was never committed goes first. If that fails, the leader
+	// tries again.
+	if r.stateDisprovedIn == req.Term {
+		if err := r.removeSnapshotsAbove(req.LastLogIndex, req.LastLogTerm); err != nil {
+			r.logger.Error("failed to remove the snapshots of a state that was never committed", "error", err)
+			rpcErr = err
+			return
+		}
+	}
+
 	// Restore snapshot
 	future := &restoreFuture{ID: sink.ID()}
 	future.ShutdownCh = r.shutdownCh
@@ -2028,6 +2079,7 @@ func (r *Raft) installSnapshot(rpc RPC, req *InstallSnapshotRequest) {
 
 	// Update the last stable snapshot info
 	r.setLastSnapshot(req.LastLogIndex, req.LastLogTerm)
+	r.stateDisprovedIn = 0
 
 	// Restore the peer set
 	r.setLatestConfiguration(reqConfiguration, reqConfigurationIndex)

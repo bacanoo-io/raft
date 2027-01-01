@@ -362,6 +362,17 @@ func (f *FileSnapshotStore) Open(id string) (*SnapshotMeta, io.ReadCloser, error
 	return &meta.SnapshotMeta, buffered, nil
 }
 
+// Remove implements the SnapshotRemover interface.
+func (f *FileSnapshotStore) Remove(id string) error {
+	if id == "." || id == ".." || id == "" || filepath.Base(id) != id {
+		return fmt.Errorf("%q is not the ID of a snapshot", id)
+	}
+	if err := os.RemoveAll(filepath.Join(f.path, id)); err != nil {
+		return fmt.Errorf("failed to remove snapshot %s: %w", id, err)
+	}
+	return nil
+}
+
 // ReapSnapshots reaps any snapshots beyond the retain count.
 func (f *FileSnapshotStore) ReapSnapshots() error {
 	return f.reapSnapshots("")

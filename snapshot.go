@@ -59,6 +59,15 @@ type SnapshotStore interface {
 	Open(id string) (*SnapshotMeta, io.ReadCloser, error)
 }
 
+// SnapshotRemover is an optional interface of a SnapshotStore that keeps more
+// than its last snapshot. A server that has to go back from a state that was never
+// committed removes the snapshots of that state with it. Otherwise it would take
+// that state again at its next start, and could send it to other servers.
+type SnapshotRemover interface {
+	// Remove deletes the snapshot with this ID. It is no error if there is none.
+	Remove(id string) error
+}
+
 // SnapshotSink is returned by StartSnapshot. The FSM will Write state
 // to the sink and call Close on completion. On error, Cancel will be invoked.
 type SnapshotSink interface {

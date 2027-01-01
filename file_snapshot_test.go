@@ -224,8 +224,15 @@ func TestFileSS_KeepsTheOneJustWritten(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, source.Close())
 
-	write(12)
+	newest := write(12)
 	require.Equal(t, []uint64{12, 11}, indexes())
+	require.NoError(t, store.Remove(newest))
+	require.NoError(t, store.Remove(newest), "it is gone already")
+	require.Equal(t, []uint64{11}, indexes())
+	for _, id := range []string{"", ".", "..", "../permTest", "a/b"} {
+		require.Error(t, store.Remove(id), id)
+	}
+	require.Equal(t, []uint64{11}, indexes())
 }
 
 func TestFileSS_Retention(t *testing.T) {
