@@ -6,6 +6,7 @@ package raft
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"reflect"
@@ -197,6 +198,35 @@ func TestNetworkTransport_Heartbeat_FastPath(t *testing.T) {
 	// Ensure fast-path is used
 	if !invoked {
 		t.Fatalf("fast-path not used")
+	}
+}
+
+// The handler of heartbeats runs beside the main goroutine of Raft. So it must never get a
+// request with a part that only the main goroutine may look at.
+func TestNetworkTransport_Heartbeat_OnlyEmptyOnes(t *testing.T) {
+	server, err := NewTCPTransportWithLogger("127.0.0.1:0", nil, 2, 10*time.Second, newTestLogger(t))
+	require.NoError(t, err)
+	defer func() { _ = server.Close() }()
+	server.SetHeartbeatHandler(func(rpc RPC) { rpc.Respond(nil, errors.New("taken for a heartbeat")) })
+	client, err := NewTCPTransportWithLogger("127.0.0.1:0", nil, 2, 10*time.Second, newTestLogger(t))
+	require.NoError(t, err)
+	defer func() { _ = client.Close() }()
+
+	for name, change := range map[string]func(*AppendEntriesRequest){
+		"a previous entry":              func(r *AppendEntriesRequest) { r.PrevLogEntry = 1 },
+		"the term of one":               func(r *AppendEntriesRequest) { r.PrevLogTerm = 1 },
+		"an entry":                      func(r *AppendEntriesRequest) { r.Entries = []*Log{{Index: 1, Term: 1}} },
+		"the commit index, and no more": func(r *AppendEntriesRequest) { r.LeaderCommitIndex = 1 },
+	} {
+		go func() {
+			rpc := <-server.Consumer()
+			rpc.Respond(&AppendEntriesResponse{Success: true}, nil)
+		}()
+		req := AppendEntriesRequest{Term: 10, RPCHeader: RPCHeader{ProtocolVersion: ProtocolVersionMax, Addr: []byte("leader")}}
+		change(&req)
+		var resp AppendEntriesResponse
+		require.NoError(t, client.AppendEntries("server", server.LocalAddr(), &req, &resp), name)
+		require.True(t, resp.Success, name)
 	}
 }
 

@@ -1460,7 +1460,10 @@ func (r *Raft) processHeartbeat(rpc RPC) {
 }
 
 // appendEntries is invoked when we get an append entries RPC call. This must
-// only be called from the main thread.
+// only be called from the main thread, except for a heartbeat: that has no
+// previous entry, no entries and no commit index, and processHeartbeat can run
+// beside the main thread. So what has no lock may be used only if one of them is
+// there.
 func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 	defer metrics.MeasureSince([]string{"raft", "rpc", "appendEntries"}, time.Now())
 	// Setup a response
@@ -1513,17 +1516,19 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 	disproves := func(index, term uint64) bool {
 		return index > 0 && index <= snapIdx && !inSnapshot(index, term)
 	}
-	if r.stateDisprovedIn != a.Term && (disproves(a.PrevLogEntry, a.PrevLogTerm) ||
-		slices.ContainsFunc(a.Entries, func(l *Log) bool { return disproves(l.Index, l.Term) })) {
-		r.logger.Warn("the leader has other entries than our last snapshot, we need its snapshot", "snapshot-index", snapIdx, "snapshot-term", snapTerm)
-		r.stateDisprovedIn = a.Term
-	}
-	if r.stateDisprovedIn == a.Term && (a.PrevLogEntry > 0 || len(a.Entries) > 0) {
-		// Only a snapshot helps now. So we say that we have nothing: the leader
-		// then tries its first entry, and after that it sends the snapshot.
-		resp.LastLog = 0
-		resp.NoRetryBackoff = true
-		return
+	if a.PrevLogEntry > 0 || len(a.Entries) > 0 { // not for a heartbeat
+		if r.stateDisprovedIn != a.Term && (disproves(a.PrevLogEntry, a.PrevLogTerm) ||
+			slices.ContainsFunc(a.Entries, func(l *Log) bool { return disproves(l.Index, l.Term) })) {
+			r.logger.Warn("the leader has other entries than our last snapshot, we need its snapshot", "snapshot-index", snapIdx, "snapshot-term", snapTerm)
+			r.stateDisprovedIn = a.Term
+		}
+		if r.stateDisprovedIn == a.Term {
+			// Only a snapshot helps now. So we say that we have nothing: the leader
+			// then tries its first entry, and after that it sends the snapshot.
+			resp.LastLog = 0
+			resp.NoRetryBackoff = true
+			return
+		}
 	}
 
 	// Verify the last log entry

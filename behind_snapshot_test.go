@@ -1086,6 +1086,45 @@ func TestRaft_BehindSnapshot_OnlyASnapshotHelps(t *testing.T) {
 	require.Equal(t, []string{"snapshot"}, f.server.state())
 }
 
+// NetworkTransport hands a heartbeat to another goroutine than the main one. So the
+// server answers heartbeats while it takes entries and snapshots. They change nothing,
+// and with -race nothing may be reported.
+func TestRaft_BehindSnapshot_HeartbeatsMeanwhile(t *testing.T) {
+	f := newAskedFollower(t, nil)
+	stop := make(chan struct{})
+	var senders sync.WaitGroup
+	var refused atomic.Int64
+	for range 4 {
+		senders.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				answer := make(chan RPCResponse, 1)
+				f.server.raft.processHeartbeat(RPC{RespChan: answer, Command: &AppendEntriesRequest{
+					RPCHeader: RPCHeader{ProtocolVersion: 3, ID: []byte(f.leader.id), Addr: []byte(f.leader.addr)},
+					Term:      f.term,
+				}})
+				if got := <-answer; !got.Response.(*AppendEntriesResponse).Success {
+					refused.Add(1)
+				}
+			}
+		})
+	}
+	for end := uint64(askedSnapIndex); end < askedSnapIndex+300; end += 10 {
+		require.False(t, f.send(asked{end, 9}, askedRun(end+1, end+1, 9), 0), "an entry that proves the state wrong")
+		require.False(t, f.send(asked{end, 3}, askedRun(end+1, end+1, 9), 0), "a heartbeat took the proof away")
+		require.True(t, f.install(asked{end - 5, 3}))
+		require.Equal(t, end-5, f.server.raft.getLastApplied(), "a heartbeat took the proof away")
+		require.True(t, f.install(asked{end + 10, 3}))
+	}
+	close(stop)
+	senders.Wait()
+	require.Zero(t, refused.Load())
+}
+
 // The proof is about the entries of one leader. The next one can have the others.
 func TestRaft_BehindSnapshot_ProofOfAnEarlierLeader(t *testing.T) {
 	f := newAskedFollower(t, nil)

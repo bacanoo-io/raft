@@ -1,3 +1,9 @@
+# 1.8.0-norca.5 (January 1st, 2027)
+
+BUG FIXES
+
+* A heartbeat does not read what only the main goroutine may use. Before, `-race` reported a data race between a heartbeat and the installation of a snapshot. It changed no answer.
+
 # 1.8.0-norca.4 (January 1st, 2027)
 
 CHANGES

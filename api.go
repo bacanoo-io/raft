@@ -145,7 +145,8 @@ type Raft struct {
 	candidateFromLeadershipTransfer atomic.Bool
 
 	// stateDisprovedIn is the term of the leader that has other entries than our
-	// last snapshot, or 0. Only the main thread uses it: a heartbeat has no entry.
+	// last snapshot, or 0. It has no lock: only the main thread may read or write it.
+	// A heartbeat runs beside that thread, and must not touch it.
 	stateDisprovedIn uint64
 
 	// Stores our local server ID, used to avoid sending RPCs to ourself
