@@ -784,3 +784,39 @@ func TestRaft_NewAddressWhileEntriesAreSent(t *testing.T) {
 	wg.Wait()
 	c.WaitForReplication(applied)
 }
+
+// An error with a snapshot makes the next pause longer, and an entry that the server
+// takes ends all pauses.
+func TestReplication_Pauses(t *testing.T) {
+	c := MakeCluster(1, t, nil)
+	defer c.Close()
+	r := c.Leader()
+	require.NoError(t, r.Apply([]byte("entry"), 0).Error())
+	last := r.getLastIndex()
+	peer := Server{Suffrage: Voter, ID: "other", Address: "other"}
+	s := &followerReplication{
+		currentTerm: r.getCurrentTerm(),
+		nextIndex:   1,
+		peer:        peer,
+		commitment:  newCommitment(make(chan struct{}, 1), Configuration{Servers: []Server{peer}}, 1),
+		notify:      map[*verifyFuture]notifyEntry{},
+		snapshots:   3,
+	}
+	_, trans := NewInmemTransport(peer.Address)
+	r.trans.(LoopbackTransport).Connect(peer.Address, trans)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rpc := <-trans.Consumer()
+		rpc.Respond(&AppendEntriesResponse{Term: s.currentTerm, Success: true}, nil)
+	}()
+	require.False(t, r.replicateTo(s, last))
+	<-done
+	require.Zero(t, s.snapshots)
+
+	require.NoError(t, r.logs.DeleteRange(1, 1))
+	r.trans.(LoopbackTransport).Disconnect(peer.Address)
+	s.nextIndex = 1
+	require.False(t, r.replicateTo(s, last))
+	require.Equal(t, uint64(1), s.failures)
+}

@@ -17,7 +17,10 @@ BUG FIXES
 * `FileSnapshotStore` keeps a snapshot that was just written, also if it already has as many newer ones as it keeps. Before, a server that had to go back to an older state could never do it.
 * `LogCache` keeps the cause of an error when an entry cannot be stored, so `errors.Is` finds it in the error of an `Apply`.
 * The replication to a server reads its address under the lock. Before, it was a data race with a server that came back with another address.
-* A follower keeps its own state if the leader sends an older snapshot. Before, it forgot entries that it had confirmed, so a confirmed write could be lost, or it refused each later entry. It goes back only if an entry of the leader proves that its state was never committed, as after a recovery by hand of servers that did not have the same entries. Then it also deletes the snapshots of that state, if the store is a `SnapshotRemover`, as `FileSnapshotStore` is.
+* A follower keeps its own state if the leader sends an older snapshot. Before, it forgot entries that it had confirmed, so a confirmed write could be lost, or it refused each later entry. It goes back only if an entry of the leader proves that its state was never committed, as after a recovery by hand of servers that did not have the same entries. Then it refuses all entries until it has the snapshot of the leader, and deletes the snapshots of its old state last, if the store is a `SnapshotRemover`, as `FileSnapshotStore` is. It can end at any moment of this and start again. Save the data of each server before you recover by hand.
+* A snapshot of the leader that ends behind a state that was never committed removes the snapshots of that state too. Before, they stayed the newest ones on the disk, so the server could start with that state, or not start, or send it to others.
+* A leader that has its whole log sends a snapshot to a follower that the entries do not help, and takes one first if it has none. Before, both repeated the same request for ever.
+* A leader waits longer and longer before it asks again, if a follower takes its snapshots and refuses the entries behind them.
 
 # 1.7.0 (June 5th, 2024)
 

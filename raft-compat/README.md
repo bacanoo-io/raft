@@ -16,6 +16,8 @@ git -C raft-compat/raft-previous-version checkout <tag>
 git add raft-compat/raft-previous-version
 ```
 
+If your clone is older than this submodule, run `git submodule sync` once before that.
+
 It is not the library of HashiCorp. This library writes the time of an entry in the format of
 `go-msgpack` v1.1.5, because the clusters of Norca have such entries. The library of HashiCorp
 writes another format, and the two cannot read the entries of each other. So no cluster can have

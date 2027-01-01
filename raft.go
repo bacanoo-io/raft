@@ -1513,10 +1513,15 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 	disproves := func(index, term uint64) bool {
 		return index > 0 && index <= snapIdx && !inSnapshot(index, term)
 	}
-	if disproves(a.PrevLogEntry, a.PrevLogTerm) ||
-		slices.ContainsFunc(a.Entries, func(l *Log) bool { return disproves(l.Index, l.Term) }) {
-		r.logger.Warn("the leader has other entries than our last snapshot", "snapshot-index", snapIdx, "snapshot-term", snapTerm)
+	if r.stateDisprovedIn != a.Term && (disproves(a.PrevLogEntry, a.PrevLogTerm) ||
+		slices.ContainsFunc(a.Entries, func(l *Log) bool { return disproves(l.Index, l.Term) })) {
+		r.logger.Warn("the leader has other entries than our last snapshot, we need its snapshot", "snapshot-index", snapIdx, "snapshot-term", snapTerm)
 		r.stateDisprovedIn = a.Term
+	}
+	if r.stateDisprovedIn == a.Term && (a.PrevLogEntry > 0 || len(a.Entries) > 0) {
+		// Only a snapshot helps now. So we say that we have nothing: the leader
+		// then tries its first entry, and after that it sends the snapshot.
+		resp.LastLog = 0
 		resp.NoRetryBackoff = true
 		return
 	}
@@ -1902,9 +1907,11 @@ func (r *Raft) requestPreVote(rpc RPC, req *RequestPreVoteRequest) {
 	resp.Granted = true
 }
 
-// removeSnapshotsAbove removes the snapshots that end behind an entry of the
-// leader, or that have another entry there.
-func (r *Raft) removeSnapshotsAbove(index, term uint64) error {
+// removeWrongSnapshots removes the snapshots of a state that was never committed.
+// index and term are the end of the snapshot of the leader. One that ends there or
+// before it, with a later term, is wrong, as terms never fall along a log. One that
+// ends behind it is wrong only if the leader has disproved our state.
+func (r *Raft) removeWrongSnapshots(index, term uint64, disproved bool) error {
 	remover, ok := r.snapshots.(SnapshotRemover)
 	if !ok {
 		return nil
@@ -1915,7 +1922,12 @@ func (r *Raft) removeSnapshotsAbove(index, term uint64) error {
 		if err != nil {
 			return err
 		}
-		wrong := slices.DeleteFunc(snapshots, func(s *SnapshotMeta) bool { return s.Index <= index && s.Term <= term })
+		wrong := slices.DeleteFunc(snapshots, func(s *SnapshotMeta) bool {
+			if s.Index > index {
+				return !disproved
+			}
+			return s.Term <= term
+		})
 		if len(wrong) == 0 {
 			return nil
 		}
@@ -2042,16 +2054,6 @@ func (r *Raft) installSnapshot(rpc RPC, req *InstallSnapshotRequest) {
 	}
 	r.logger.Info("copied to local snapshot", "bytes", n)
 
-	// The state that was never committed goes first. If that fails, the leader
-	// tries again.
-	if r.stateDisprovedIn == req.Term {
-		if err := r.removeSnapshotsAbove(req.LastLogIndex, req.LastLogTerm); err != nil {
-			r.logger.Error("failed to remove the snapshots of a state that was never committed", "error", err)
-			rpcErr = err
-			return
-		}
-	}
-
 	// Restore snapshot
 	future := &restoreFuture{ID: sink.ID()}
 	future.ShutdownCh = r.shutdownCh
@@ -2075,6 +2077,7 @@ func (r *Raft) installSnapshot(rpc RPC, req *InstallSnapshotRequest) {
 
 	// Update the last stable snapshot info
 	r.setLastSnapshot(req.LastLogIndex, req.LastLogTerm)
+	disproved := r.stateDisprovedIn == req.Term
 	r.stateDisprovedIn = 0
 
 	// Restore the peer set
@@ -2083,13 +2086,18 @@ func (r *Raft) installSnapshot(rpc RPC, req *InstallSnapshotRequest) {
 
 	// The snapshot is safe on the disk. With a log that does not belong to it we
 	// must neither follow nor lead, so nothing else happens until that is deleted.
+	// Wrong snapshots come last. They belong to that log, and without them it has a
+	// gap, with which the server does not start.
 	for failures := uint64(0); ; {
 		err := r.dropOtherLog(true)
+		if err == nil {
+			err = r.removeWrongSnapshots(req.LastLogIndex, req.LastLogTerm, disproved)
+		}
 		if err == nil {
 			break
 		}
 		failures++
-		r.logger.Error("failed to delete a log that does not belong to the snapshot, trying again", "error", err)
+		r.logger.Error("failed to delete what does not belong to the snapshot, trying again", "error", err)
 		select {
 		case <-time.After(backoff(failureWait, failures, maxFailureScale)):
 		case <-r.shutdownCh:

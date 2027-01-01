@@ -78,6 +78,10 @@ type followerReplication struct {
 	// used to apply backoff.
 	failures uint64
 
+	// snapshots counts the snapshots that the follower took since it last took an
+	// entry. If it refuses the entries behind each of them, there is a pause too.
+	snapshots uint64
+
 	// notifyCh is notified to send out a heartbeat, which is used to check that
 	// this server is still leader.
 	notifyCh chan struct{}
@@ -309,6 +313,7 @@ START:
 
 		// Clear any failures, allow pipelining
 		s.failures = 0
+		s.snapshots = 0
 		s.allowPipeline = true
 	} else {
 		atomic.StoreUint64(&s.nextIndex, max(min(s.nextIndex-1, resp.LastLog+1), 1))
@@ -316,6 +321,11 @@ START:
 			s.failures = 0
 		} else {
 			s.failures++
+		}
+		if req.PrevLogEntry == 0 && resp.NoRetryBackoff {
+			// It has nothing to compare the first entry with, and refuses it. So it
+			// needs a snapshot, although we have all entries.
+			goto SEND_SNAP
 		}
 		r.logger.Warn("appendEntries rejected, sending older logs", "peer", peer, "next", atomic.LoadUint64(&s.nextIndex))
 	}
@@ -345,6 +355,7 @@ SEND_SNAP:
 		return true
 	} else if err != nil {
 		r.logger.Error("failed to send snapshot to", "peer", peer, "error", err)
+		s.failures++
 		return
 	}
 
@@ -360,6 +371,16 @@ func (r *Raft) sendLatestSnapshot(s *followerReplication) (bool, error) {
 	if err != nil {
 		r.logger.Error("failed to list snapshots", "error", err)
 		return false, err
+	}
+
+	// A young cluster has none yet, and can need thousands of entries for the first.
+	if len(snapshots) == 0 {
+		if err := r.Snapshot().Error(); err != nil {
+			return false, fmt.Errorf("failed to take the first snapshot: %w", err)
+		}
+		if snapshots, err = r.snapshots.List(); err != nil {
+			return false, err
+		}
 	}
 
 	// Check we have at least a single snapshot
@@ -401,7 +422,6 @@ func (r *Raft) sendLatestSnapshot(s *followerReplication) (bool, error) {
 	var resp InstallSnapshotResponse
 	if err := r.trans.InstallSnapshot(peer.ID, peer.Address, &req, &resp, snapshot); err != nil {
 		r.logger.Error("failed to install snapshot", "peer", peer.ID, "id", snapID, "error", err)
-		s.failures++
 		return false, err
 	}
 	labels := []metrics.Label{{Name: "peer_id", Value: string(peer.ID)}}
@@ -427,8 +447,9 @@ func (r *Raft) sendLatestSnapshot(s *followerReplication) (bool, error) {
 		atomic.StoreUint64(&s.nextIndex, meta.Index+1)
 		s.commitment.match(peer.ID, meta.Index)
 
-		// Clear any failures
-		s.failures = 0
+		// The first one clears any failures
+		s.failures = s.snapshots
+		s.snapshots++
 
 		// Notify we are still leader
 		s.notifyLeader(mark)

@@ -319,18 +319,20 @@ func BootstrapCluster(conf *Config, logs LogStore, stable StableStore,
 // discard this FSM and any associated state and provide a fresh one when
 // calling NewRaft later.
 //
-// A typical way to recover the cluster is to shut down all servers and then
-// run RecoverCluster on every server using an identical configuration. When
-// the cluster is then restarted, and election should occur and then Raft will
-// resume normal operation. If it's desired to make a particular server the
-// leader, this can be used to inject a new configuration with that server as
-// the sole voter, and then join up other new clean-state peer servers using
-// the usual APIs in order to bring the cluster back into a known state.
+// To recover a cluster that has lost most of its servers for good:
 //
-// Never recover one server while others of the cluster run or come back with
-// their old configuration. Two leaders can then write different entries with
-// the same index and term. No server can see the difference, so the states of
-// the servers differ from then on.
+//  1. Stop all servers that are left, and save the data of each one.
+//  2. Find the one with the newest entry: the highest term, and with the same
+//     term the highest index. The others can lack writes that were confirmed.
+//  3. Run RecoverCluster on this server only, with a configuration that has this
+//     server as the only voter, and start it.
+//  4. Empty the log, the stable store and the snapshots of all other servers.
+//     Then add them again, as new servers.
+//
+// A lost server must never come back with its old data. It still has the old
+// configuration, so it can find a majority for that one, and two leaders then
+// write different entries with the same index and term. No server can see the
+// difference, so the states of the servers differ from then on.
 func RecoverCluster(conf *Config, fsm FSM, logs LogStore, stable StableStore,
 	snaps SnapshotStore, trans Transport, configuration Configuration,
 ) error {
