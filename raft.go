@@ -1100,7 +1100,8 @@ func (r *Raft) quorumSize() int {
 // not the one from the snapshot, so that we can restore into a new cluster. We
 // will also use the higher of the index of the snapshot, or the current index,
 // and then add 1 to that, so we force a new state with a hole in the Raft log,
-// so that the snapshot will be sent to followers and used for any new joiners.
+// so that the snapshot will be sent to the servers that join later. There must
+// be no other server now.
 // This can only be run on the leader, and returns a future that can be used to
 // block until complete.
 func (r *Raft) restoreUserSnapshot(meta *SnapshotMeta, reader io.Reader) error {
@@ -1110,6 +1111,13 @@ func (r *Raft) restoreUserSnapshot(meta *SnapshotMeta, reader io.Reader) error {
 	version := meta.Version
 	if version < SnapshotVersionMin || version > SnapshotVersionMax {
 		return fmt.Errorf("unsupported snapshot version %d", version)
+	}
+
+	// The other servers would not have the restored state if this one is lost
+	// now, and this one alone would go on with it. A server that is still to
+	// be committed counts as well.
+	if len(r.configurations.latest.Servers) > 1 {
+		return ErrRestoreSeveralServers
 	}
 
 	// We don't support snapshots while there's a config change

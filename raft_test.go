@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1643,7 +1644,7 @@ func snapshotAndRestore(t *testing.T, offset uint64, monotonicLogStore bool, res
 	conf.LeaderLeaseTimeout = 500 * time.Millisecond
 
 	var c *cluster
-	numPeers := 3
+	numPeers := 1 // a restore is refused with more
 	optsMonotonic := &MakeClusterOpts{
 		Peers:         numPeers,
 		Bootstrap:     true,
@@ -1724,26 +1725,20 @@ func snapshotAndRestore(t *testing.T, offset uint64, monotonicLogStore bool, res
 	}
 
 	// Ensure raft logs are removed for monotonic log stores but remain
-	// untouched for non-monotic (BoltDB) logstores of the leader. The logs of the
-	// followers do not have the last entry of the snapshot, so they are removed.
+	// untouched for non-monotic (BoltDB) logstores.
 	// When first index = 1, then logs have remained untouched.
 	// When first index is set to the next commit index / last index, then
 	// it means logs have been removed.
-	raftNodes := make([]*Raft, 0, numPeers+1)
-	raftNodes = append(raftNodes, leader)
-	raftNodes = append(raftNodes, c.Followers()...)
-	for _, raftNode := range raftNodes {
-		firstLogIndex, err := raftNode.logs.FirstIndex()
-		require.NoError(t, err)
-		lastLogIndex, err := raftNode.logs.LastIndex()
-		require.NoError(t, err)
-		if monotonicLogStore || raftNode != leader {
-			require.Equal(t, expected, firstLogIndex)
-		} else {
-			require.Equal(t, uint64(1), firstLogIndex)
-		}
-		require.Equal(t, expected, lastLogIndex)
+	firstLogIndex, err := leader.logs.FirstIndex()
+	require.NoError(t, err)
+	lastLogIndex, err := leader.logs.LastIndex()
+	require.NoError(t, err)
+	if monotonicLogStore {
+		require.Equal(t, expected, firstLogIndex)
+	} else {
+		require.Equal(t, uint64(1), firstLogIndex)
 	}
+	require.Equal(t, expected, lastLogIndex)
 	// Ensure all the fsm logs are the same and that we have everything that was
 	// part of the original snapshot, and that the contents after were
 	// reverted.
@@ -1793,6 +1788,86 @@ func TestRaft_UserRestore(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A restore is only for one server. With more, a leader that is lost in the middle
+// would leave a state that the others do not have.
+func TestRaft_UserRestore_SeveralServers(t *testing.T) {
+	refused := func(t *testing.T, c *cluster) {
+		t.Helper()
+		leader := c.Leader()
+		require.NoError(t, leader.Apply([]byte("before"), 0).Error())
+		snap := leader.Snapshot()
+		require.NoError(t, snap.Error())
+		meta, reader, err := snap.Open()
+		require.NoError(t, err)
+		defer func() { _ = reader.Close() }()
+		lastIndex := leader.getLastIndex()
+		snapIndex, _ := leader.getLastSnapshot()
+
+		require.ErrorIs(t, leader.Restore(meta, reader, 5*time.Second), ErrRestoreSeveralServers)
+
+		require.Equal(t, lastIndex, leader.getLastIndex())
+		index, _ := leader.getLastSnapshot()
+		require.Equal(t, snapIndex, index)
+		snaps, err := leader.snapshots.List()
+		require.NoError(t, err)
+		require.Len(t, snaps, 1)
+	}
+
+	t.Run("three with a vote", func(t *testing.T) {
+		c := MakeCluster(3, t, nil)
+		defer c.Close()
+		refused(t, c)
+		require.NoError(t, c.Leader().Apply([]byte("after"), 0).Error())
+		c.EnsureSame(t)
+	})
+
+	t.Run("one of two has no vote", func(t *testing.T) {
+		c := MakeCluster(1, t, nil)
+		defer c.Close()
+		require.NoError(t, c.Leader().AddNonvoter("other", "nowhere", 0, 0).Error())
+		refused(t, c)
+	})
+}
+
+// The servers that join after a restore get the restored state, and keep it when
+// the first one is lost.
+func TestRaft_UserRestore_ThenServersJoin(t *testing.T) {
+	c := MakeCluster(1, t, nil)
+	defer c.Close()
+	leader := c.Leader()
+	require.NoError(t, leader.Apply([]byte("restored"), 0).Error())
+	snap := leader.Snapshot()
+	require.NoError(t, snap.Error())
+	require.NoError(t, leader.Apply([]byte("lost"), 0).Error())
+	meta, reader, err := snap.Open()
+	require.NoError(t, err)
+	defer func() { _ = reader.Close() }()
+	require.NoError(t, leader.Restore(meta, reader, 5*time.Second))
+
+	for range 2 {
+		other := MakeClusterNoBootstrap(1, t, nil)
+		c.Merge(other)
+		c.FullyConnect()
+		require.NoError(t, leader.AddVoter(other.rafts[0].localID, other.rafts[0].localAddr, 0, 0).Error())
+	}
+	require.NoError(t, leader.Apply([]byte("after"), 0).Error())
+	c.EnsureSame(t)
+
+	c.Disconnect(leader.localAddr)
+	var next *Raft
+	require.Eventually(t, func() bool {
+		for _, r := range c.rafts {
+			if r != leader && r.State() == Leader {
+				next = r
+			}
+		}
+		return next != nil
+	}, 10*time.Second, 5*time.Millisecond)
+	require.NoError(t, next.Apply([]byte("last"), 0).Error())
+	want := [][]byte{[]byte("restored"), []byte("after"), []byte("last")}
+	require.Equal(t, want, getMockFSM(c.fsms[slices.Index(c.rafts, next)]).Logs())
 }
 
 func TestRaft_SendSnapshotFollower(t *testing.T) {

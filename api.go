@@ -58,6 +58,10 @@ var (
 	// ErrEnqueueTimeout is returned when a command fails due to a timeout.
 	ErrEnqueueTimeout = errors.New("timed out enqueuing operation")
 
+	// ErrRestoreSeveralServers is returned by Restore if the cluster has more than
+	// one server, with or without a vote. Nothing was changed.
+	ErrRestoreSeveralServers = errors.New("a restore is possible only in a cluster with one server")
+
 	// ErrNothingNewToSnapshot is returned when trying to create a snapshot
 	// but there's nothing new committed to the FSM since we started.
 	ErrNothingNewToSnapshot = errors.New("nothing new to snapshot")
@@ -1099,15 +1103,16 @@ func (r *Raft) Snapshot() SnapshotFuture {
 // not the one from the snapshot, so that we can restore into a new cluster. We
 // will also use the max of the index of the snapshot, or the current index,
 // and then add 1 to that, so we force a new state with a hole in the Raft log,
-// so that the snapshot will be sent to followers and used for any new joiners.
+// so that the snapshot will be sent to the servers that join later.
 // This can only be run on the leader, and blocks until the restore is complete
 // or an error occurs.
 //
-// WARNING! This operation has the leader take on the state of the snapshot and
-// then sets itself up so that it replicates that to its followers though the
-// install snapshot process. This involves a potentially dangerous period where
-// the leader commits ahead of its followers, so should only be used for disaster
-// recovery into a fresh cluster, and should not be used in normal operations.
+// The cluster must have one server. With more, Restore changes nothing and
+// returns ErrRestoreSeveralServers: a leader takes the restored state before the
+// others have it, so if it is lost at that moment, it alone has a state that was
+// never committed. To restore a cluster of several servers, either restore one
+// server and let the others join it, or commit an entry of your own that makes
+// each state machine load the same state.
 func (r *Raft) Restore(meta *SnapshotMeta, reader io.Reader, timeout time.Duration) error {
 	metrics.IncrCounter([]string{"raft", "restore"}, 1)
 	var timer <-chan time.Time
@@ -1133,10 +1138,8 @@ func (r *Raft) Restore(meta *SnapshotMeta, reader io.Reader, timeout time.Durati
 		}
 	}
 
-	// Apply a no-op log entry. Waiting for this allows us to wait until the
-	// followers have gotten the restore and replicated at least this new
-	// entry, which shows that we've also faulted and installed the
-	// snapshot with the contents of the restore.
+	// Apply a no-op log entry, so that the restored state has a committed entry
+	// behind it when the first other server joins.
 	noop := &logFuture{
 		log: Log{
 			Type: LogNoop,

@@ -1,5 +1,9 @@
 # UNRELEASED
 
+CHANGES
+
+* `Restore` works only in a cluster with one server. With more, it changes nothing and returns `ErrRestoreSeveralServers`. Before, a leader that was lost in the middle of a restore kept a state that the other servers never had.
+
 IMPROVEMENETS
 
 * Added a flag to skip legacy duplicate telemetry. [GH-630](https://github.com/hashicorp/raft/pull/630)
