@@ -1,3 +1,3 @@
-[submodule "raft-compat/raft-latest"]
+[submodule "raft-compat/raft-previous-version"]
 	path = raft-compat/raft-previous-version
-	url = https://github.com/hashicorp/raft.git
+	url = https://github.com/bacanoo-io/raft.git

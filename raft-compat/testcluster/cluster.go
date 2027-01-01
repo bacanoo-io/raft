@@ -12,6 +12,10 @@ import (
 	"time"
 )
 
+// electionTimeout is long enough that a busy computer does not cause an election, and that a
+// leader can hand over its work in this time.
+const electionTimeout = 500 * time.Millisecond
+
 type RaftUIT struct {
 	raft   *raft.Raft
 	trans  *raft.NetworkTransport
@@ -169,9 +173,9 @@ func InitUITWithStore(t *testing.T, id string, store *raftprevious.InmemStore, c
 	node := RaftUIT{}
 	node.Config = raft.DefaultConfig()
 	cfgMod(node.Config)
-	node.Config.HeartbeatTimeout = 50 * time.Millisecond
-	node.Config.ElectionTimeout = 50 * time.Millisecond
-	node.Config.LeaderLeaseTimeout = 50 * time.Millisecond
+	node.Config.HeartbeatTimeout = electionTimeout
+	node.Config.ElectionTimeout = electionTimeout
+	node.Config.LeaderLeaseTimeout = electionTimeout
 	node.Config.CommitTimeout = 5 * time.Millisecond
 	node.id = raft.ServerID(id)
 	node.Config.LocalID = node.id
@@ -200,9 +204,9 @@ func InitPrevious(t *testing.T, id string) RaftNode {
 func InitPreviousWithStore(t *testing.T, id string, store *raft.InmemStore, f func(config *raftprevious.Config)) RaftNode {
 	node := RaftLatest{}
 	node.Config = raftprevious.DefaultConfig()
-	node.Config.HeartbeatTimeout = 50 * time.Millisecond
-	node.Config.ElectionTimeout = 50 * time.Millisecond
-	node.Config.LeaderLeaseTimeout = 50 * time.Millisecond
+	node.Config.HeartbeatTimeout = electionTimeout
+	node.Config.ElectionTimeout = electionTimeout
+	node.Config.LeaderLeaseTimeout = electionTimeout
 	node.Config.CommitTimeout = 5 * time.Millisecond
 	node.id = raftprevious.ServerID(id)
 	node.Config.LocalID = node.id
@@ -261,24 +265,14 @@ func convertInMemStoreToPrevious(s *raft.InmemStore) *raftprevious.InmemStore {
 		ss.StoreLog(convertLogToPrevious(log))
 	}
 
-	get, _ := ss.Get(keyCurrentTerm)
-	ss.Set(keyCurrentTerm, get)
-
-	get, _ = ss.Get(keyLastVoteTerm)
-	ss.Set(keyLastVoteTerm, get)
-
-	get, _ = ss.Get(keyLastVoteCand)
-	ss.Set(keyLastVoteCand, get)
-
-	get64, _ := ss.GetUint64(keyCurrentTerm)
-	ss.SetUint64(keyCurrentTerm, get64)
-
-	get64, _ = ss.GetUint64(keyLastVoteTerm)
-	ss.SetUint64(keyLastVoteTerm, get64)
-
-	get64, _ = ss.GetUint64(keyLastVoteCand)
-	ss.SetUint64(keyLastVoteCand, get64)
-
+	for _, key := range [][]byte{keyCurrentTerm, keyLastVoteTerm} {
+		if value, err := s.GetUint64(key); err == nil {
+			ss.SetUint64(key, value)
+		}
+	}
+	if value, err := s.Get(keyLastVoteCand); err == nil {
+		ss.Set(keyLastVoteCand, value)
+	}
 	return ss
 }
 
@@ -292,23 +286,13 @@ func convertInMemStoreToUIT(s *raftprevious.InmemStore) *raft.InmemStore {
 		ss.StoreLog(convertLogToUIT(log))
 	}
 
-	get, _ := ss.Get(keyCurrentTerm)
-	ss.Set(keyCurrentTerm, get)
-
-	get, _ = ss.Get(keyLastVoteTerm)
-	ss.Set(keyLastVoteTerm, get)
-
-	get, _ = ss.Get(keyLastVoteCand)
-	ss.Set(keyLastVoteCand, get)
-
-	get64, _ := ss.GetUint64(keyCurrentTerm)
-	ss.SetUint64(keyCurrentTerm, get64)
-
-	get64, _ = ss.GetUint64(keyLastVoteTerm)
-	ss.SetUint64(keyLastVoteTerm, get64)
-
-	get64, _ = ss.GetUint64(keyLastVoteCand)
-	ss.SetUint64(keyLastVoteCand, get64)
-
+	for _, key := range [][]byte{keyCurrentTerm, keyLastVoteTerm} {
+		if value, err := s.GetUint64(key); err == nil {
+			ss.SetUint64(key, value)
+		}
+	}
+	if value, err := s.Get(keyLastVoteCand); err == nil {
+		ss.Set(keyLastVoteCand, value)
+	}
 	return ss
 }

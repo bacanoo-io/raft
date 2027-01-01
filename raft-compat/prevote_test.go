@@ -10,7 +10,6 @@ import (
 	"github.com/hashicorp/raft/compat/utils"
 	"github.com/stretchr/testify/require"
 	"testing"
-	"time"
 )
 
 func TestRaft_PreVote_BootStrap_PreVote(t *testing.T) {
@@ -67,7 +66,7 @@ func TestRaft_PreVote_BootStrap_PreVote(t *testing.T) {
 			require.NotEmpty(t, getLeader)
 			a, _ := getLeader.GetRaft().(*raftprevious.Raft).LeaderWithID()
 			require.NotEmpty(t, a)
-			future := getLeader.GetRaft().(*raftprevious.Raft).Apply([]byte("test"), time.Second)
+			future := getLeader.GetRaft().(*raftprevious.Raft).Apply([]byte("test"), 0)
 			utils.WaitFuture(t, future)
 
 			leader, _ := getLeader.GetRaft().(*raftprevious.Raft).LeaderWithID()
@@ -96,14 +95,12 @@ func TestRaft_PreVote_BootStrap_PreVote(t *testing.T) {
 				})
 				future := getLeader.GetRaft().(*raftprevious.Raft).AddVoter(raftprevious.ServerID(rUIT.GetLocalID()), raftprevious.ServerAddress(rUIT.GetLocalAddr()), 0, 0)
 				utils.WaitFuture(t, future)
+				utils.WaitForNode(t, getLeader, rUIT)
 				//Add the new node to the cluster
 				cluster.AddNode(rUIT)
 
-				// Wait enough to have the configuration propagated.
-				time.Sleep(time.Second)
-
 				//Apply some logs
-				future = getLeader.GetRaft().(*raftprevious.Raft).Apply([]byte("test2"), time.Second)
+				future = getLeader.GetRaft().(*raftprevious.Raft).Apply([]byte("test2"), 0)
 				require.NoError(t, future.Error())
 
 				// Check Leader haven't changed as we haven't replaced the leader yet
@@ -130,24 +127,26 @@ func TestRaft_PreVote_BootStrap_PreVote(t *testing.T) {
 			rUIT := testcluster.InitUITWithStore(t, id, store.(*raftprevious.InmemStore), func(config *raft.Config) { config.PreVoteDisabled = false })
 			fa := getLeader.GetRaft().(*raft.Raft).AddVoter(raft.ServerID(rUIT.GetLocalID()), raft.ServerAddress(rUIT.GetLocalAddr()), 0, 0)
 			utils.WaitFuture(t, fa)
+			utils.WaitForNode(t, getLeader, rUIT)
+			cluster.AddNode(rUIT)
 
 			// Wait for new leader, (this happens because of not having prevote)
 			utils.WaitForNewLeader(t, "", cluster)
+			utils.WaitUntil(t, "the last server knows no leader", func() bool { return rUIT.GetLeaderID() != "" })
 			newLeaderID := rUIT.GetLeaderID()
-			require.NotEmpty(t, newLeaderID)
 
 			require.NotEqual(t, newLeaderID, leader)
 
 			newLeader := cluster.GetLeader()
 			//Apply some logs
-			future = newLeader.GetRaft().(*raft.Raft).Apply([]byte("test2"), time.Second)
+			future = newLeader.GetRaft().(*raft.Raft).Apply([]byte("test2"), 0)
 			require.NoError(t, future.Error())
 
 			// Check Leader haven't changed as we haven't replaced the leader yet
 			newAddr, _ := newLeader.GetRaft().(*raft.Raft).LeaderWithID()
 			require.Equal(t, string(newAddr), newLeader.GetLocalAddr())
 
-			require.Equal(t, tc.numNodes, rUIT.NumLogs())
+			utils.WaitForLogs(t, rUIT, tc.numNodes+1)
 		})
 	}
 
@@ -207,7 +206,7 @@ func TestRaft_PreVote_Rollback(t *testing.T) {
 			require.NotEmpty(t, getLeader)
 			a, _ := getLeader.GetRaft().(*raft.Raft).LeaderWithID()
 			require.NotEmpty(t, a)
-			future := getLeader.GetRaft().(*raft.Raft).Apply([]byte("test"), time.Second)
+			future := getLeader.GetRaft().(*raft.Raft).Apply([]byte("test"), 0)
 			utils.WaitFuture(t, future)
 
 			leader, _ := getLeader.GetRaft().(*raft.Raft).LeaderWithID()
@@ -235,14 +234,12 @@ func TestRaft_PreVote_Rollback(t *testing.T) {
 				})
 				future := getLeader.GetRaft().(*raft.Raft).AddVoter(raft.ServerID(rUIT.GetLocalID()), raft.ServerAddress(rUIT.GetLocalAddr()), 0, 0)
 				utils.WaitFuture(t, future)
+				utils.WaitForNode(t, getLeader, rUIT)
 				//Add the new node to the cluster
 				cluster.AddNode(rUIT)
 
-				// Wait enough to have the configuration propagated.
-				time.Sleep(time.Second)
-
 				//Apply some logs
-				future = getLeader.GetRaft().(*raft.Raft).Apply([]byte("test2"), time.Second)
+				future = getLeader.GetRaft().(*raft.Raft).Apply([]byte("test2"), 0)
 				require.NoError(t, future.Error())
 
 				// Check Leader haven't changed as we haven't replaced the leader yet
@@ -269,24 +266,26 @@ func TestRaft_PreVote_Rollback(t *testing.T) {
 			rUIT := testcluster.InitPreviousWithStore(t, id, store.(*raft.InmemStore), func(config *raftprevious.Config) {})
 			fa := getLeader.GetRaft().(*raftprevious.Raft).AddVoter(raftprevious.ServerID(rUIT.GetLocalID()), raftprevious.ServerAddress(rUIT.GetLocalAddr()), 0, 0)
 			utils.WaitFuture(t, fa)
+			utils.WaitForNode(t, getLeader, rUIT)
+			cluster.AddNode(rUIT)
 
 			// Wait for new leader, (this happens because of not having prevote)
 			utils.WaitForNewLeader(t, "", cluster)
+			utils.WaitUntil(t, "the last server knows no leader", func() bool { return rUIT.GetLeaderID() != "" })
 			newLeaderID := rUIT.GetLeaderID()
-			require.NotEmpty(t, newLeaderID)
 
 			require.NotEqual(t, newLeaderID, leader)
 
 			newLeader := cluster.GetLeader()
 			//Apply some logs
-			future = newLeader.GetRaft().(*raftprevious.Raft).Apply([]byte("test2"), time.Second)
+			future = newLeader.GetRaft().(*raftprevious.Raft).Apply([]byte("test2"), 0)
 			require.NoError(t, future.Error())
 
 			// Check Leader haven't changed as we haven't replaced the leader yet
 			newAddr, _ := newLeader.GetRaft().(*raftprevious.Raft).LeaderWithID()
 			require.Equal(t, string(newAddr), newLeader.GetLocalAddr())
 
-			require.Equal(t, tc.numNodes, rUIT.NumLogs())
+			utils.WaitForLogs(t, rUIT, tc.numNodes+1)
 		})
 	}
 

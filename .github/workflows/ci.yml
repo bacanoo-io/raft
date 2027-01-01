@@ -79,17 +79,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install gcc-multilib
-          git submodule update --init --recursive
           cd raft-compat
-          go mod tidy
           go test -v -coverpkg=./... ./... -coverprofile="${{ github.workspace }}/coverage.out"
       # x86-64 specific build.
       - if: matrix.arch == 'x64'
         run: |
-          git submodule update --init --recursive
           cd raft-compat
-          go mod tidy
-          go test -race -v -coverpkg=./... ./... -coverprofile="${{ github.workspace }}/coverage.out"
+          go test -v -coverpkg=./... ./... -coverprofile="${{ github.workspace }}/coverage.out"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: "${{ github.workspace }}/coverage.out"

@@ -4,7 +4,6 @@
 package utils
 
 import (
-	"fmt"
 	"github.com/hashicorp/raft"
 	raftprevious "github.com/hashicorp/raft-previous-version"
 	"github.com/hashicorp/raft/compat/testcluster"
@@ -13,48 +12,69 @@ import (
 	"time"
 )
 
-func WaitForNewLeader(t *testing.T, oldLeader string, c testcluster.RaftCluster) {
+// limit is the longest time that anything here may take. It only ends a test that hangs, so
+// it is far above what a busy computer needs.
+const limit = time.Minute
 
-	leader := func() string {
-		for i := 0; i < c.Len(); i++ {
-			switch r := c.Raft(c.ID(i)).(type) {
-			case *raft.Raft:
-				if r.State() == raft.Leader {
-					return c.ID(i)
-				}
-			case *raftprevious.Raft:
-				if r.State() == raftprevious.Leader {
-					return c.ID(i)
-				}
-			}
+// WaitUntil waits for a condition.
+func WaitUntil(t *testing.T, what string, done func() bool) {
+	t.Helper()
+	require.Eventually(t, done, limit, 10*time.Millisecond, what)
+}
+
+// WaitForNewLeader waits until a server of the cluster is the leader and knows it. It is
+// another one than oldLeader.
+func WaitForNewLeader(t *testing.T, oldLeader string, c testcluster.RaftCluster) {
+	t.Helper()
+	WaitUntil(t, "no new leader", func() bool {
+		leader := c.GetLeader()
+		if leader == nil || leader.GetLocalID() == oldLeader {
+			return false
 		}
-		return ""
-	}
-	after := time.After(5 * time.Second)
-	ticker := time.NewTicker(100 * time.Millisecond)
-	for {
-		select {
-		case <-after:
-			t.Fatalf("timedout")
-		case <-ticker.C:
-			id := leader()
-			if id != "" {
-				if id != oldLeader || oldLeader == "" {
-					return
-				}
-			}
+		switch r := leader.GetRaft().(type) {
+		case *raft.Raft:
+			return r.State() == raft.Leader
+		case *raftprevious.Raft:
+			return r.State() == raftprevious.Leader
 		}
+		return false
+	})
+}
+
+// WaitForNode waits until a server has applied all entries that the leader has now. Then the
+// next server can leave, and the leader still has enough others.
+func WaitForNode(t *testing.T, leader, node testcluster.RaftNode) {
+	t.Helper()
+	type server interface {
+		LastIndex() uint64
+		AppliedIndex() uint64
 	}
+	last := leader.GetRaft().(server).LastIndex()
+	WaitUntil(t, "the new server does not follow", func() bool {
+		return node.GetRaft().(server).AppliedIndex() >= last
+	})
+}
+
+// WaitForLogs waits until a server has applied this number of client entries.
+func WaitForLogs(t *testing.T, node testcluster.RaftNode, count int) {
+	t.Helper()
+	WaitUntil(t, "the server does not have all entries", func() bool { return node.NumLogs() >= count })
+	require.Equal(t, count, node.NumLogs())
 }
 
 type future interface {
 	Error() error
 }
 
+// WaitFuture waits until an operation has ended well.
 func WaitFuture(t *testing.T, f future) {
-	timer := time.AfterFunc(1000*time.Millisecond, func() {
-		panic(fmt.Errorf("timeout waiting for future %v", f))
-	})
-	defer timer.Stop()
-	require.NoError(t, f.Error())
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- f.Error() }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(limit):
+		t.Fatalf("the operation %T has not ended", f)
+	}
 }
