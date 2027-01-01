@@ -326,6 +326,11 @@ func BootstrapCluster(conf *Config, logs LogStore, stable StableStore,
 // leader, this can be used to inject a new configuration with that server as
 // the sole voter, and then join up other new clean-state peer servers using
 // the usual APIs in order to bring the cluster back into a known state.
+//
+// Never recover one server while others of the cluster run or come back with
+// their old configuration. Two leaders can then write different entries with
+// the same index and term. No server can see the difference, so the states of
+// the servers differ from then on.
 func RecoverCluster(conf *Config, fsm FSM, logs LogStore, stable StableStore,
 	snaps SnapshotStore, trans Transport, configuration Configuration,
 ) error {
