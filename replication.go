@@ -137,6 +137,13 @@ func (s *followerReplication) notifyLeader(mark uint64) {
 	s.notifyFutures(true, mark)
 }
 
+// currentPeer returns the follower with its present address.
+func (s *followerReplication) currentPeer() Server {
+	s.peerLock.RLock()
+	defer s.peerLock.RUnlock()
+	return s.peer
+}
+
 // notifyNotLeader tells all the waiting verify futures that the follower knows
 // a newer term. That stays true, so it does not matter when they were added.
 func (s *followerReplication) notifyNotLeader() {
@@ -240,9 +247,7 @@ PIPELINE:
 	// to standard mode on failure.
 	if err := r.pipelineReplicate(s); err != nil {
 		if err != ErrPipelineReplicationNotSupported {
-			s.peerLock.RLock()
-			peer := s.peer
-			s.peerLock.RUnlock()
+			peer := s.currentPeer()
 			r.logger.Error("failed to start pipeline replication to", "peer", peer, "error", err)
 		}
 	}
@@ -269,9 +274,7 @@ START:
 		}
 	}
 
-	s.peerLock.RLock()
-	peer = s.peer
-	s.peerLock.RUnlock()
+	peer = s.currentPeer()
 
 	// Setup the request
 	if err := r.setupAppendEntries(s, &req, atomic.LoadUint64(&s.nextIndex), lastIndex); err == ErrLogNotFound {
@@ -389,9 +392,7 @@ func (r *Raft) sendLatestSnapshot(s *followerReplication) (bool, error) {
 		ConfigurationIndex: meta.ConfigurationIndex,
 	}
 
-	s.peerLock.RLock()
-	peer := s.peer
-	s.peerLock.RUnlock()
+	peer := s.currentPeer()
 
 	r.logger.Info("installing snapshot on", "peer", peer.ID, "id", snapID, "size", req.Size)
 	// Make the call
@@ -460,9 +461,7 @@ func (r *Raft) heartbeat(s *followerReplication, stopCh chan struct{}) {
 			return
 		}
 
-		s.peerLock.RLock()
-		peer := s.peer
-		s.peerLock.RUnlock()
+		peer := s.currentPeer()
 
 		mark := s.notifyMark()
 		start := time.Now()
@@ -506,9 +505,7 @@ func (r *Raft) heartbeat(s *followerReplication, stopCh chan struct{}) {
 // We only pipeline AppendEntries commands, and if we ever hit an error, we fall
 // back to the standard replication which can handle more complex situations.
 func (r *Raft) pipelineReplicate(s *followerReplication) error {
-	s.peerLock.RLock()
-	peer := s.peer
-	s.peerLock.RUnlock()
+	peer := s.currentPeer()
 
 	// Create a new pipeline
 	pipeline, err := r.trans.AppendEntriesPipeline(peer.ID, peer.Address)
@@ -583,7 +580,7 @@ func (r *Raft) pipelineSend(s *followerReplication, p AppendPipeline, marks *syn
 	// Pipeline the append entries
 	marks.Store(req, s.notifyMark())
 	if _, err := p.AppendEntries(req, new(AppendEntriesResponse)); err != nil {
-		r.logger.Error("failed to pipeline appendEntries", "peer", s.peer, "error", err)
+		r.logger.Error("failed to pipeline appendEntries", "peer", s.currentPeer(), "error", err)
 		return true
 	}
 
@@ -609,9 +606,7 @@ func (r *Raft) pipelineDecode(s *followerReplication, p AppendPipeline, marks *s
 	for {
 		select {
 		case ready := <-respCh:
-			s.peerLock.RLock()
-			peer := s.peer
-			s.peerLock.RUnlock()
+			peer := s.currentPeer()
 
 			req, resp := ready.Request(), ready.Response()
 			// For a request that we do not know the mark is 0, which confirms
@@ -728,7 +723,7 @@ func appendStats(peer string, start time.Time, logs float32, skipLegacy bool) {
 
 // handleStaleTerm is used when a follower indicates that we have a stale term.
 func (r *Raft) handleStaleTerm(s *followerReplication) {
-	r.logger.Error("peer has newer term, stopping replication", "peer", s.peer)
+	r.logger.Error("peer has newer term, stopping replication", "peer", s.currentPeer())
 	s.notifyNotLeader() // No longer leader
 	asyncNotifyCh(s.stepDown)
 }
@@ -741,7 +736,7 @@ func updateLastAppended(s *followerReplication, req *AppendEntriesRequest, mark 
 	if logs := req.Entries; len(logs) > 0 {
 		last := logs[len(logs)-1]
 		atomic.StoreUint64(&s.nextIndex, last.Index+1)
-		s.commitment.match(s.peer.ID, last.Index)
+		s.commitment.match(s.currentPeer().ID, last.Index)
 	}
 
 	// Notify still leader

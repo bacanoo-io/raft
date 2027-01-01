@@ -703,3 +703,84 @@ func TestRaft_VerifyLeader_Snapshot(t *testing.T) {
 	require.Len(t, r.verifyCh, 1, "calls that were confirmed")
 	require.Same(t, before, <-r.verifyCh)
 }
+
+// closedPipeline takes no request.
+type closedPipeline struct{ AppendPipeline }
+
+func (closedPipeline) AppendEntries(*AppendEntriesRequest, *AppendEntriesResponse) (AppendFuture, error) {
+	return nil, ErrTransportShutdown
+}
+
+// The main thread changes the address of a server while the replication to that server
+// runs. Each use of the address has to hold the lock. Only a run with -race can fail.
+func TestReplication_NewAddressMeanwhile(t *testing.T) {
+	c := MakeCluster(1, t, nil)
+	defer c.Close()
+	r := c.Leader()
+
+	for name, use := range map[string]func(*followerReplication){
+		"confirmed entries": func(s *followerReplication) {
+			updateLastAppended(s, &AppendEntriesRequest{Entries: []*Log{{Index: 1}}}, 0)
+		},
+		"newer term": r.handleStaleTerm,
+		"lost pipeline": func(s *followerReplication) {
+			next := uint64(1)
+			r.pipelineSend(s, closedPipeline{}, new(sync.Map), &next, 0)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			peer := Server{Suffrage: Voter, ID: "other", Address: "before"}
+			s := &followerReplication{
+				peer:       peer,
+				commitment: newCommitment(make(chan struct{}, 1), Configuration{Servers: []Server{peer}}, 1),
+				notify:     map[*verifyFuture]notifyEntry{},
+				stepDown:   make(chan struct{}, 1),
+			}
+			var wg sync.WaitGroup
+			wg.Go(func() { use(s) })
+			wg.Go(func() {
+				s.peerLock.Lock()
+				defer s.peerLock.Unlock()
+				s.peer.Address = "after"
+			})
+			wg.Wait()
+		})
+	}
+}
+
+// A server that comes back with another address gets the entries there.
+func TestRaft_NewAddressWhileEntriesAreSent(t *testing.T) {
+	c := MakeCluster(3, t, nil)
+	defer c.Close()
+	leader := c.Leader()
+	follower := c.Followers()[0]
+	addresses := []ServerAddress{follower.localAddr, "another address"}
+	for _, trans := range c.trans {
+		trans.(LoopbackTransport).Connect(addresses[1], follower.trans)
+	}
+
+	stop := make(chan struct{})
+	applied := 0
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for ; ; applied++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := leader.Apply([]byte("entry"), 0).Error(); err != nil {
+				t.Errorf("entry %d: %v", applied, err)
+				return
+			}
+		}
+	})
+	for i := range 20 {
+		if err := leader.AddVoter(follower.localID, addresses[(i+1)%2], 0, 0).Error(); err != nil {
+			t.Errorf("change %d: %v", i, err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	c.WaitForReplication(applied)
+}
