@@ -104,8 +104,13 @@ func (r *Raft) setLeader(leaderAddr ServerAddress, leaderID ServerID) {
 	r.leaderAddr = leaderAddr
 	oldLeaderID := r.leaderID
 	r.leaderID = leaderID
+	changed := oldLeaderAddr != leaderAddr || oldLeaderID != leaderID
+	if changed {
+		close(r.leaderChanged)
+		r.leaderChanged = make(chan struct{})
+	}
 	r.leaderLock.Unlock()
-	if oldLeaderAddr != leaderAddr || oldLeaderID != leaderID {
+	if changed {
 		r.observe(LeaderObservation{Leader: leaderAddr, LeaderAddr: leaderAddr, LeaderID: leaderID})
 	}
 }
@@ -171,6 +176,10 @@ func (r *Raft) runFollower() {
 			r.mainThreadSaturation.working()
 			r.processRPC(rpc)
 
+		case rpc := <-r.heartbeatCh:
+			r.mainThreadSaturation.working()
+			r.appendEntries(rpc, rpc.Command.(*AppendEntriesRequest))
+
 		case c := <-r.configurationChangeCh:
 			r.mainThreadSaturation.working()
 			// Reject any operations since we are not the leader
@@ -216,6 +225,11 @@ func (r *Raft) runFollower() {
 			// Restart the heartbeat timer
 			hbTimeout := r.config().HeartbeatTimeout
 			heartbeatTimer = randomTimeout(hbTimeout)
+
+			// If we were busy for long, the first heartbeat of a new leader can wait
+			// for us. It is a contact too.
+			for time.Since(r.LastContact()) >= hbTimeout && r.takeHeartbeat() {
+			}
 
 			// Check if we have had a successful contact
 			lastContact := r.LastContact()
@@ -324,6 +338,10 @@ func (r *Raft) runCandidate() {
 		case rpc := <-r.rpcCh:
 			r.mainThreadSaturation.working()
 			r.processRPC(rpc)
+
+		case rpc := <-r.heartbeatCh:
+			r.mainThreadSaturation.working()
+			r.appendEntries(rpc, rpc.Command.(*AppendEntriesRequest))
 		case preVote := <-prevoteCh:
 			// This a pre-vote case it should trigger a "real" election if the pre-vote is won.
 			r.mainThreadSaturation.working()
@@ -429,6 +447,12 @@ func (r *Raft) runCandidate() {
 
 		case <-electionTimer:
 			r.mainThreadSaturation.working()
+			// The heartbeat of a leader can wait for us
+			for r.getState() == Candidate && r.takeHeartbeat() {
+			}
+			if r.getState() != Candidate {
+				return
+			}
 			// Election failed! Restart the election. We simply return,
 			// which will kick us back into runCandidate
 			r.logger.Warn("Election timeout reached, restarting election")
@@ -684,6 +708,10 @@ func (r *Raft) leaderLoop() {
 		case rpc := <-r.rpcCh:
 			r.mainThreadSaturation.working()
 			r.processRPC(rpc)
+
+		case rpc := <-r.heartbeatCh:
+			r.mainThreadSaturation.working()
+			r.appendEntries(rpc, rpc.Command.(*AppendEntriesRequest))
 
 		case <-r.leaderState.stepDown:
 			r.mainThreadSaturation.working()
@@ -1431,9 +1459,11 @@ func (r *Raft) processRPC(rpc RPC) {
 	}
 }
 
-// processHeartbeat is a special handler used just for heartbeat requests
-// so that they can be fast-pathed if a transport supports it. This must only
-// be called from the main thread.
+// processHeartbeat is a special handler used just for heartbeat requests, so that
+// a transport can have them answered while the main thread is busy, for example
+// with its disk. It runs beside that thread, so it may not change the term, the
+// state or the leader: the main thread would go on with what it knew before. It
+// answers only what changes none of them, and gives the rest to the main thread.
 func (r *Raft) processHeartbeat(rpc RPC) {
 	defer metrics.MeasureSince([]string{"raft", "rpc", "processHeartbeat"}, time.Now())
 
@@ -1445,12 +1475,76 @@ func (r *Raft) processHeartbeat(rpc RPC) {
 	}
 
 	// Ensure we are only handling a heartbeat
-	switch cmd := rpc.Command.(type) {
-	case *AppendEntriesRequest:
-		r.appendEntries(rpc, cmd)
-	default:
+	a, ok := rpc.Command.(*AppendEntriesRequest)
+	if !ok {
 		r.logger.Error("expected heartbeat, got", "command", hclog.Fmt("%#v", rpc.Command))
 		rpc.Respond(nil, fmt.Errorf("unexpected command"))
+		return
+	}
+
+	for {
+		answered, changed := r.answerHeartbeat(rpc, a)
+		if answered {
+			return
+		}
+		select {
+		case r.heartbeatCh <- rpc:
+			return
+		case <-changed:
+			// The main thread can have learned of this leader by another request, and
+			// be busy with that now. Then we can answer after all.
+		case <-r.shutdownCh:
+			return
+		}
+	}
+}
+
+// answerHeartbeat answers a heartbeat of an old term, and one of the leader that
+// we follow. For any other it returns a channel that is closed when the leader
+// changes.
+//
+// The answer is right for the moment in which the term is read. The term never
+// falls, and it is there before we vote in it. So if we say yes, we had not voted
+// in a later term when the request came, and the leader may count on that.
+func (r *Raft) answerHeartbeat(rpc RPC, a *AppendEntriesRequest) (bool, <-chan struct{}) {
+	r.leaderLock.RLock()
+	leaderAddr, leaderID, changed := r.leaderAddr, r.leaderID, r.leaderChanged
+	r.leaderLock.RUnlock()
+
+	term := r.getCurrentTerm()
+	if a.Term >= term {
+		addr, id := r.leaderOf(a)
+		if a.Term > term || r.getState() != Follower || addr != leaderAddr || id != leaderID {
+			return false, changed
+		}
+		r.setLastContact()
+	}
+	rpc.Respond(&AppendEntriesResponse{
+		RPCHeader: r.getRPCHeader(),
+		Term:      term,
+		LastLog:   r.getLastIndex(),
+		Success:   a.Term == term,
+	}, nil)
+	return true, nil
+}
+
+// leaderOf returns the leader that sent the request.
+func (r *Raft) leaderOf(a *AppendEntriesRequest) (ServerAddress, ServerID) {
+	if len(a.Addr) > 0 {
+		return r.trans.DecodePeer(a.Addr), ServerID(a.ID)
+	}
+	return r.trans.DecodePeer(a.Leader), ServerID(a.ID)
+}
+
+// takeHeartbeat handles a heartbeat that waits for the main thread, and reports
+// whether there was one. This must only be called from the main thread.
+func (r *Raft) takeHeartbeat() bool {
+	select {
+	case rpc := <-r.heartbeatCh:
+		r.appendEntries(rpc, rpc.Command.(*AppendEntriesRequest))
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1478,7 +1572,7 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 
 	// Increase the term if we see a newer one, also transition to follower
 	// if we ever get an appendEntries call
-	if a.Term > r.getCurrentTerm() || (r.getState() != Follower && !r.candidateFromLeadershipTransfer.Load()) {
+	if a.Term > r.getCurrentTerm() || r.getState() != Follower {
 		// Ensure transition to follower
 		r.setState(Follower)
 		r.setCurrentTerm(a.Term)
@@ -1486,11 +1580,7 @@ func (r *Raft) appendEntries(rpc RPC, a *AppendEntriesRequest) {
 	}
 
 	// Save the current leader
-	if len(a.Addr) > 0 {
-		r.setLeader(r.trans.DecodePeer(a.Addr), ServerID(a.ID))
-	} else {
-		r.setLeader(r.trans.DecodePeer(a.Leader), ServerID(a.ID))
-	}
+	r.setLeader(r.leaderOf(a))
 
 	// Our last snapshot stands for the entries up to its end: our log need not have
 	// them. (An older version can have left other ones there. To delete them would

@@ -125,8 +125,10 @@ type Raft struct {
 	// leaderAddr is the current cluster leader Address
 	leaderAddr ServerAddress
 	// LeaderID is the current cluster leader ID
-	leaderID   ServerID
-	leaderLock sync.RWMutex
+	leaderID ServerID
+	// leaderChanged is closed when the leader changes, and then there is a new one.
+	leaderChanged chan struct{}
+	leaderLock    sync.RWMutex
 
 	// leaderCh is used to notify of leadership changes
 	leaderCh chan bool
@@ -165,6 +167,10 @@ type Raft struct {
 
 	// RPC chan comes from the transport layer
 	rpcCh <-chan RPC
+
+	// heartbeatCh takes the heartbeats that processHeartbeat may not answer. It has
+	// no buffer, so the sender can still answer one itself while it waits.
+	heartbeatCh chan RPC
 
 	// Shutdown channel to exit, protected to prevent concurrent exits
 	shutdown     bool
@@ -567,6 +573,8 @@ func NewRaft(conf *Config, fsm FSM, logs LogStore, stable StableStore, snaps Sna
 		configurationChangeCh: make(chan *configurationChangeFuture),
 		configurations:        configurations{},
 		rpcCh:                 trans.Consumer(),
+		heartbeatCh:           make(chan RPC),
+		leaderChanged:         make(chan struct{}),
 		snapshots:             snaps,
 		userSnapshotCh:        make(chan *userSnapshotFuture),
 		userRestoreCh:         make(chan *userRestoreFuture),

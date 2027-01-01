@@ -60,6 +60,8 @@ type Transport interface {
 	// as a fast-pass. This is to avoid head-of-line blocking from
 	// disk IO. If a Transport does not support this, it can simply
 	// ignore the call, and push the heartbeat onto the Consumer channel.
+	// The handler can wait for the main thread, so it must not run in a goroutine
+	// that brings other requests too, except those of the same connection.
 	SetHeartbeatHandler(cb func(rpc RPC))
 
 	// TimeoutNow is used to start a leadership transfer to the target node.

@@ -1,3 +1,10 @@
+# 1.8.0-norca.3.1 (January 1st, 2027)
+
+BUG FIXES
+
+* Only the main goroutine changes the term, the state and the leader. Before, a heartbeat with a newer term changed them beside it. So the term of a server could fall back and the server could vote twice in one term, a server could lead in the term of another leader, and a leader that heard of a newer one could still write an entry with the term of the new one. Then two servers could keep different states, and nothing noticed it. A server still answers the heartbeats of the leader that it follows while its disk is busy.
+* A server that was busy for longer than its heartbeat timeout does not stand for election if the heartbeat of a leader waits for it.
+
 # UNRELEASED
 
 IMPROVEMENETS

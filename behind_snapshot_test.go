@@ -38,6 +38,9 @@ type followerDisk struct {
 	keep     int    // so many deletions fail, and leave a half of the range
 	noGaps   bool   // the log cannot have a gap
 	hold     func() // called once, when the next snapshot begins
+
+	beforeStable func(key []byte, value uint64) // called before each number goes into the stable store
+	beforeLogs   func()                         // called before entries go into the log
 }
 
 func (d *followerDisk) IsMonotonic() bool { return d.noGaps }
@@ -79,6 +82,12 @@ func (d *followerDisk) GetLog(index uint64, out *Log) error {
 func (d *followerDisk) StoreLog(l *Log) error { return d.StoreLogs([]*Log{l}) }
 
 func (d *followerDisk) StoreLogs(logs []*Log) error {
+	d.lock.Lock()
+	before := d.beforeLogs
+	d.lock.Unlock()
+	if before != nil {
+		before()
+	}
 	d.lock.Lock()
 	defer d.lock.Unlock()
 	if d.ended {
@@ -452,6 +461,7 @@ type askedFollower struct {
 	cluster *followerCluster
 	server  *followerServer
 	leader  *followerServer
+	term    uint64 // of the leader
 	trans   *InmemTransport
 }
 
@@ -475,7 +485,7 @@ func newAskedDisk(t *testing.T, log []asked) *askedFollower {
 		conf.HeartbeatTimeout, conf.ElectionTimeout = time.Minute, time.Minute
 		conf.TrailingLogs = 0
 	})
-	f := &askedFollower{t: t, cluster: c, server: c.servers[0], leader: c.servers[1]}
+	f := &askedFollower{t: t, cluster: c, server: c.servers[0], leader: c.servers[1], term: 9}
 	disk := f.server.disk
 	require.NoError(t, disk.DeleteRange(1, 1))
 	for _, e := range log {
@@ -493,7 +503,7 @@ func (f *askedFollower) send(prev asked, entries []asked, commit uint64) bool {
 	f.t.Helper()
 	req := &AppendEntriesRequest{
 		RPCHeader:         RPCHeader{ProtocolVersion: 3, ID: []byte(f.leader.id), Addr: []byte(f.leader.addr)},
-		Term:              9,
+		Term:              f.term,
 		PrevLogEntry:      prev.index,
 		PrevLogTerm:       prev.term,
 		LeaderCommitIndex: commit,
