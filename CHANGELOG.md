@@ -1,12 +1,21 @@
-# UNRELEASED
+# 1.8.0-norca.4 (January 1st, 2027)
 
 CHANGES
 
 * `Restore` works only in a cluster with one server. With more, it changes nothing and returns `ErrRestoreSeveralServers`. Before, a leader that was lost in the middle of a restore kept a state that the other servers never had.
+* The comment of `RecoverCluster` says how to recover a cluster: on the one server with the newest entries, with all others stopped. They join again as new servers. Save the data of each server before you recover by hand.
 
-IMPROVEMENETS
+BUG FIXES
 
-* Added a flag to skip legacy duplicate telemetry. [GH-630](https://github.com/hashicorp/raft/pull/630)
+* A follower keeps its own state if the leader sends an older snapshot, also right after its start. It goes back only if an entry of the leader proves that its state was never committed, as after a recovery by hand of servers that did not have the same entries. Then it refuses all entries until it has the snapshot of the leader, and deletes the snapshots of its old state last, if the store is a `SnapshotRemover`, as `FileSnapshotStore` is. It can end at any moment of this and start again.
+* A snapshot of the leader that ends behind a state that was never committed removes the snapshots of that state too. Before, they stayed the newest ones on the disk, so the server could start with that state, or not start, or send it to others.
+* `FileSnapshotStore` keeps a snapshot that was just written, also if it already has as many newer ones as it keeps. Before, a server that had to go back to an older state could never do it.
+* A leader that has its whole log sends a snapshot to a follower that the entries do not help, and takes one first if it has none. Before, both repeated the same request for ever.
+* A leader waits longer and longer before it asks again, if a follower takes its snapshots and refuses the entries behind them, or if it cannot take or send a snapshot.
+* `LogCache` keeps the cause of an error when an entry cannot be stored, so `errors.Is` finds it in the error of an `Apply`.
+* The replication to a server reads its address under the lock. Before, it was a data race with a server that came back with another address.
+
+# 1.8.0-norca.3 (January 1st, 2027)
 
 BUG FIXES
 
@@ -14,13 +23,13 @@ BUG FIXES
 * A follower commits only entries that the request of the leader has compared with its log.
 * A server that installs a snapshot deletes a log that does not have the last entry of the snapshot. Before, entries of a lost leader stayed there, and the server could send them later as committed ones. If the server ends before the log is deleted, it deletes it at its next start. If the log cannot be deleted, the server waits and tries again. At a start, `NewRaft` returns the error. A log that an older version left, and that has the last entry of a later snapshot of the server itself, cannot be told from a right one. It stays until it is compacted.
 * A log store without gaps keeps the right entries behind an installed snapshot. Before, they were deleted.
-* `FileSnapshotStore` keeps a snapshot that was just written, also if it already has as many newer ones as it keeps. Before, a server that had to go back to an older state could never do it.
-* `LogCache` keeps the cause of an error when an entry cannot be stored, so `errors.Is` finds it in the error of an `Apply`.
-* The replication to a server reads its address under the lock. Before, it was a data race with a server that came back with another address.
-* A follower keeps its own state if the leader sends an older snapshot. Before, it forgot entries that it had confirmed, so a confirmed write could be lost, or it refused each later entry. It goes back only if an entry of the leader proves that its state was never committed, as after a recovery by hand of servers that did not have the same entries. Then it refuses all entries until it has the snapshot of the leader, and deletes the snapshots of its old state last, if the store is a `SnapshotRemover`, as `FileSnapshotStore` is. It can end at any moment of this and start again. Save the data of each server before you recover by hand.
-* A snapshot of the leader that ends behind a state that was never committed removes the snapshots of that state too. Before, they stayed the newest ones on the disk, so the server could start with that state, or not start, or send it to others.
-* A leader that has its whole log sends a snapshot to a follower that the entries do not help, and takes one first if it has none. Before, both repeated the same request for ever.
-* A leader waits longer and longer before it asks again, if a follower takes its snapshots and refuses the entries behind them.
+* A follower keeps its own state if the leader sends an older snapshot. Before, it forgot entries that it had confirmed, so a confirmed write could be lost, or it refused each later entry. One case is left until 1.8.0-norca.4: a server that has just started and does not know yet what is committed still takes the older snapshot.
+
+# 1.8.0
+
+IMPROVEMENTS
+
+* Added a flag to skip legacy duplicate telemetry. [GH-630](https://github.com/hashicorp/raft/pull/630)
 
 # 1.7.0 (June 5th, 2024)
 

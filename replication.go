@@ -317,15 +317,16 @@ START:
 		s.allowPipeline = true
 	} else {
 		atomic.StoreUint64(&s.nextIndex, max(min(s.nextIndex-1, resp.LastLog+1), 1))
-		if resp.NoRetryBackoff {
-			s.failures = 0
-		} else {
+		switch {
+		case !resp.NoRetryBackoff:
 			s.failures++
-		}
-		if req.PrevLogEntry == 0 && resp.NoRetryBackoff {
+		case req.PrevLogEntry == 0:
 			// It has nothing to compare the first entry with, and refuses it. So it
-			// needs a snapshot, although we have all entries.
+			// needs a snapshot, although we have all entries. The failures stay:
+			// they count the snapshots that did not get there.
 			goto SEND_SNAP
+		default:
+			s.failures = 0
 		}
 		r.logger.Warn("appendEntries rejected, sending older logs", "peer", peer, "next", atomic.LoadUint64(&s.nextIndex))
 	}

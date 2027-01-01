@@ -785,8 +785,8 @@ func TestRaft_NewAddressWhileEntriesAreSent(t *testing.T) {
 	c.WaitForReplication(applied)
 }
 
-// An error with a snapshot makes the next pause longer, and an entry that the server
-// takes ends all pauses.
+// An error with a snapshot makes the next pause longer, also if the server first refuses
+// an entry each time. An entry that it takes ends all pauses.
 func TestReplication_Pauses(t *testing.T) {
 	c := MakeCluster(1, t, nil)
 	defer c.Close()
@@ -804,19 +804,32 @@ func TestReplication_Pauses(t *testing.T) {
 	}
 	_, trans := NewInmemTransport(peer.Address)
 	r.trans.(LoopbackTransport).Connect(peer.Address, trans)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		rpc := <-trans.Consumer()
-		rpc.Respond(&AppendEntriesResponse{Term: s.currentTerm, Success: true}, nil)
-	}()
-	require.False(t, r.replicateTo(s, last))
-	<-done
+	// replicate sends the first entry. The server gives these answers.
+	replicate := func(answers ...func(RPC)) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for _, answer := range answers {
+				answer(<-trans.Consumer())
+			}
+		}()
+		atomic.StoreUint64(&s.nextIndex, 1)
+		require.False(t, r.replicateTo(s, last))
+		<-done
+	}
+	replicate(func(rpc RPC) { rpc.Respond(&AppendEntriesResponse{Term: s.currentTerm, Success: true}, nil) })
 	require.Zero(t, s.snapshots)
 
+	needsSnapshot := func(rpc RPC) { rpc.Respond(&AppendEntriesResponse{Term: s.currentTerm, NoRetryBackoff: true}, nil) }
+	noSpace := func(rpc RPC) { rpc.Respond(nil, errors.New("no space")) }
+	for want := uint64(1); want <= 4; want++ {
+		replicate(needsSnapshot, noSpace)
+		require.Equal(t, want, s.failures)
+	}
+
+	// The leader does not have the entry, and the server is not there.
 	require.NoError(t, r.logs.DeleteRange(1, 1))
 	r.trans.(LoopbackTransport).Disconnect(peer.Address)
-	s.nextIndex = 1
-	require.False(t, r.replicateTo(s, last))
-	require.Equal(t, uint64(1), s.failures)
+	replicate()
+	require.Equal(t, uint64(5), s.failures)
 }
